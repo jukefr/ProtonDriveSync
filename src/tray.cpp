@@ -3,11 +3,19 @@
 
 #include <QAction>
 #include <QCoreApplication>
+#include <QCursor>
+#include <QGuiApplication>
 #include <QIcon>
+#include <QJsonArray>
+#include <QJsonDocument>
+#include <QJsonObject>
 #include <QMenu>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPixmap>
+#include <QProcess>
+#include <QScreen>
+#include <QTimer>
 #include <QWindow>
 
 TrayController::TrayController(Backend *backend, QObject *parent)
@@ -72,9 +80,136 @@ void TrayController::showWindow()
 {
     if (!m_window)
         return;
+    const bool isHyprland = !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
+    int cx = -1, cy = -1;
+    if (isHyprland) {
+        QProcess proc;
+        proc.start(QStringLiteral("hyprctl"), {QStringLiteral("-j"), QStringLiteral("cursorpos")});
+        if (proc.waitForFinished(500)) {
+            const auto obj = QJsonDocument::fromJson(proc.readAllStandardOutput()).object();
+            if (obj.contains("x") && obj.contains("y")) {
+                cx = obj.value("x").toInt();
+                cy = obj.value("y").toInt();
+            }
+        }
+    }
+    if (!isHyprland)
+        positionNearTray();
     m_window->show();
     m_window->raise();
     m_window->requestActivate();
+    if (isHyprland) {
+        QTimer::singleShot(35, this, [this, cx, cy] { positionOnHyprland(cx, cy); });
+    }
+}
+
+void TrayController::positionNearTray()
+{
+    if (!m_window)
+        return;
+    const QRect trayRect = m_tray ? m_tray->geometry() : QRect();
+    const QPoint anchor = trayRect.isValid() && !trayRect.isEmpty() ? trayRect.center() : QCursor::pos();
+    QScreen *screen = QGuiApplication::screenAt(anchor);
+    if (!screen)
+        screen = QGuiApplication::primaryScreen();
+    if (!screen)
+        return;
+
+    const QRect avail = screen->availableGeometry();
+    const int w = m_window->width() > 0 ? m_window->width() : 400;
+    const int h = m_window->height() > 0 ? m_window->height() : 580;
+    constexpr int margin = 8;
+
+    int x = qBound(avail.left() + margin, anchor.x() - w / 2, avail.right() - w - margin);
+    int y;
+    if (anchor.y() < avail.top() + avail.height() / 2)
+        y = avail.top() + margin;
+    else
+        y = avail.bottom() - h - margin;
+    y = qBound(avail.top() + margin, y, avail.bottom() - h - margin);
+    m_window->setPosition(x, y);
+}
+
+void TrayController::positionOnHyprland(int cx, int cy)
+{
+    if (!m_window || !m_window->isVisible())
+        return;
+
+    // Locate our Hyprland client address by PID.
+    QProcess clientsProc;
+    clientsProc.start(QStringLiteral("hyprctl"), {QStringLiteral("-j"), QStringLiteral("clients")});
+    if (!clientsProc.waitForFinished(500))
+        return;
+    QString addr;
+    bool isFloating = false;
+    const qint64 myPid = QCoreApplication::applicationPid();
+    for (const auto &val : QJsonDocument::fromJson(clientsProc.readAllStandardOutput()).array()) {
+        const auto obj = val.toObject();
+        if (obj.value("pid").toVariant().toLongLong() == myPid) {
+            addr = obj.value("address").toString();
+            isFloating = obj.value("floating").toBool();
+            break;
+        }
+    }
+    if (addr.isEmpty())
+        return;
+
+    // Read focused monitor geometry & reserved taskbar margins.
+    QProcess monProc;
+    monProc.start(QStringLiteral("hyprctl"), {QStringLiteral("-j"), QStringLiteral("monitors")});
+    if (!monProc.waitForFinished(500))
+        return;
+    QJsonObject mon;
+    const auto mons = QJsonDocument::fromJson(monProc.readAllStandardOutput()).array();
+    for (const auto &val : mons) {
+        const auto obj = val.toObject();
+        if (obj.value("focused").toBool()) {
+            mon = obj;
+            break;
+        }
+    }
+    if (mon.isEmpty() && !mons.isEmpty())
+        mon = mons.first().toObject();
+    if (mon.isEmpty())
+        return;
+
+    const double scale = mon.value("scale").toDouble(1.0) > 0 ? mon.value("scale").toDouble(1.0) : 1.0;
+    const int mx = mon.value("x").toInt();
+    const int my = mon.value("y").toInt();
+    const int mw = qRound(mon.value("width").toInt() / scale);
+    const int mh = qRound(mon.value("height").toInt() / scale);
+    const auto res = mon.value("reserved").toArray();
+    const int rLeft = res.size() > 0 ? res[0].toInt() : 0;
+    const int rTop = res.size() > 1 ? res[1].toInt() : 0;
+    const int rRight = res.size() > 2 ? res[2].toInt() : 0;
+    const int rBottom = res.size() > 3 ? res[3].toInt() : 0;
+
+    const int w = 400;
+    const int h = 580;
+    constexpr int margin = 8;
+    const int availLeft = mx + rLeft + margin;
+    const int availRight = mx + mw - rRight - margin;
+    const int availTop = my + rTop + margin;
+    const int availBottom = my + mh - rBottom - margin;
+
+    if (cx < 0 || cy < 0) {
+        cx = availRight - w / 2;
+        cy = availTop;
+    }
+
+    int x = qBound(availLeft, cx - w / 2, qMax(availLeft, availRight - w));
+    int y;
+    if (cy < my + mh / 2)
+        y = availTop;
+    else
+        y = qMax(availTop, availBottom - h);
+
+    QStringList batch;
+    if (!isFloating)
+        batch << QStringLiteral("dispatch setfloating address:%1").arg(addr);
+    batch << QStringLiteral("dispatch resizewindowpixel exact %1 %2,address:%3").arg(w).arg(h).arg(addr);
+    batch << QStringLiteral("dispatch movewindowpixel exact %1 %2,address:%3").arg(x).arg(y).arg(addr);
+    QProcess::startDetached(QStringLiteral("hyprctl"), {QStringLiteral("--batch"), batch.join(QStringLiteral("; "))});
 }
 
 void TrayController::toggleWindow()

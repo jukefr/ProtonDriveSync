@@ -4,6 +4,10 @@ ProtonDriveSync is an unofficial Linux desktop app that keeps one local folder i
 
 It bundles the pinned [Proton Drive SDK](https://github.com/ProtonDriveApps/sdk) into a standalone helper binary and stores its own session in your desktop Secret Service keyring. You do not need rclone, the separate Proton Drive CLI, or a standalone Node/Bun runtime once the package is installed.
 
+<p align="center">
+  <img src="docs/screenshot.png" alt="ProtonDriveSync activity popover" width="380">
+</p>
+
 ## Install
 
 Download the latest release from [GitHub Releases](https://github.com/jukefr/ProtonDriveSync/releases):

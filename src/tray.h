@@ -31,6 +31,8 @@ private slots:
 
 private:
     static QIcon makeIcon(const QString &syncState, int progressPct = -1);
+    void positionNearTray();
+    void positionOnHyprland(int cx, int cy);
 
     Backend *m_backend = nullptr;
     QPointer<QWindow> m_window;

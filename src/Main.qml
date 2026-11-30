@@ -5,10 +5,10 @@ import QtQuick.Layouts
 Basic.ApplicationWindow {
     id: window
     visible: true
-    width: 560
-    height: 620
-    minimumWidth: 440
-    minimumHeight: 440
+    width: 400
+    height: 580
+    minimumWidth: 360
+    minimumHeight: 460
     title: qsTr("ProtonDriveSync")
     color: base
     font.family: "Adwaita Sans"
@@ -150,6 +150,7 @@ Basic.ApplicationWindow {
     }
 
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
+    Shortcut { sequence: "Escape"; enabled: tray.available && !help.opened && !details.opened && !remoteField.activeFocus && !patternsField.activeFocus; onActivated: window.hide() }
     Shortcut { sequence: "Q"; enabled: !remoteField.activeFocus && !patternsField.activeFocus; onActivated: window.close() }
     Shortcut { sequence: "?"; enabled: !remoteField.activeFocus && !patternsField.activeFocus; onActivated: help.opened ? help.close() : help.open() }
 
@@ -221,11 +222,11 @@ Basic.ApplicationWindow {
         contentHeight: setup.implicitHeight + setup.y + 12
         ColumnLayout {
             id: setup
-            x: Math.max(16, (widthAvailable - 520) / 2)
-            y: 16
-            width: Math.min(520, widthAvailable - 32)
+            x: 12
+            y: 12
+            width: Math.max(200, widthAvailable - 24)
             readonly property real widthAvailable: window.width
-            spacing: 12
+            spacing: 10
 
             Group {
                 RowLayout {
@@ -381,9 +382,9 @@ Basic.ApplicationWindow {
     // Dropbox-style Activity view
     ColumnLayout {
         anchors.fill: parent
-        anchors.margins: 16
+        anchors.margins: 12
         visible: window.activity
-        spacing: 12
+        spacing: 10
 
         // Status summary card
         Rectangle {
@@ -391,22 +392,22 @@ Basic.ApplicationWindow {
             color: window.surface
             radius: 10
             border.color: window.line
-            implicitHeight: summaryCol.implicitHeight + 24
+            implicitHeight: summaryCol.implicitHeight + 20
 
             ColumnLayout {
                 id: summaryCol
                 anchors.fill: parent
-                anchors.margins: 12
-                spacing: 10
+                anchors.margins: 10
+                spacing: 8
 
                 RowLayout {
                     Layout.fillWidth: true
-                    spacing: 12
+                    spacing: 10
 
                     Rectangle {
-                        Layout.preferredWidth: 36
-                        Layout.preferredHeight: 36
-                        radius: 18
+                        Layout.preferredWidth: 34
+                        Layout.preferredHeight: 34
+                        radius: 17
                         color: Qt.rgba(window.stateColor(backend.syncState).r,
                                        window.stateColor(backend.syncState).g,
                                        window.stateColor(backend.syncState).b, 0.18)
@@ -417,7 +418,7 @@ Basic.ApplicationWindow {
                         Copy {
                             anchors.centerIn: parent
                             text: window.stateGlyph(backend.syncState)
-                            font.pixelSize: 16
+                            font.pixelSize: 15
                             font.weight: Font.Bold
                             color: window.stateColor(backend.syncState)
                         }
@@ -429,7 +430,7 @@ Basic.ApplicationWindow {
                         Copy {
                             Layout.fillWidth: true
                             text: window.stateTitle(backend.syncState)
-                            font.pixelSize: 14
+                            font.pixelSize: 13
                             font.weight: Font.Bold
                             elide: Text.ElideRight
                         }
@@ -442,26 +443,12 @@ Basic.ApplicationWindow {
                             elide: Text.ElideMiddle
                         }
                     }
-
-                    Action {
-                        text: qsTr("Folder")
-                        quiet: true
-                        enabled: backend.folder.length > 0
-                        Accessible.name: qsTr("Open local folder")
-                        onClicked: backend.openLocalFolder()
-                    }
-                    Action {
-                        text: qsTr("Web ↗")
-                        quiet: true
-                        Accessible.name: qsTr("Open Proton Drive in browser")
-                        onClicked: backend.openDriveWeb()
-                    }
                 }
 
                 // Live progress bar during active sync transfers
                 Rectangle {
                     Layout.fillWidth: true
-                    Layout.preferredHeight: 6
+                    Layout.preferredHeight: 5
                     radius: 3
                     color: window.base
                     visible: backend.active && backend.progressTotal > 0
@@ -473,6 +460,26 @@ Basic.ApplicationWindow {
                                ? Math.max(8, parent.width * Math.min(1, backend.progressDone / backend.progressTotal))
                                : 0
                         Behavior on width { NumberAnimation { duration: 250; easing.type: Easing.OutCubic } }
+                    }
+                }
+
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 6
+                    Action {
+                        Layout.fillWidth: true
+                        text: qsTr("Open folder")
+                        implicitHeight: 28
+                        verticalPadding: 4
+                        enabled: backend.folder.length > 0
+                        onClicked: backend.openLocalFolder()
+                    }
+                    Action {
+                        Layout.fillWidth: true
+                        text: qsTr("Proton Drive ↗")
+                        implicitHeight: 28
+                        verticalPadding: 4
+                        onClicked: backend.openDriveWeb()
                     }
                 }
             }
