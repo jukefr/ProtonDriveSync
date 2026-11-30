@@ -220,13 +220,17 @@ void TrayController::positionOnHyprland(int cx, int cy, int attempt)
     else
         y = qMax(availTop, availBottom - h);
 
-    QStringList batch;
+    const auto runDispatch = [](const QStringList &args) {
+        QProcess p;
+        p.start(QStringLiteral("hyprctl"), QStringList{QStringLiteral("dispatch")} + args);
+        p.waitForFinished(500);
+    };
+    const auto target = QStringLiteral("address:%1").arg(addr);
     if (!isFloating)
-        batch << QStringLiteral("dispatch setfloating address:%1").arg(addr);
-    batch << QStringLiteral("dispatch resizewindowpixel exact %1 %2,address:%3").arg(w).arg(h).arg(addr);
-    batch << QStringLiteral("dispatch movewindowpixel exact %1 %2,address:%3").arg(x).arg(y).arg(addr);
-    batch << QStringLiteral("dispatch focuswindow address:%1").arg(addr);
-    QProcess::startDetached(QStringLiteral("hyprctl"), {QStringLiteral("--batch"), batch.join(QStringLiteral("; "))});
+        runDispatch({QStringLiteral("setfloating"), target});
+    runDispatch({QStringLiteral("resizewindowpixel"), QStringLiteral("exact %1 %2,%3").arg(w).arg(h).arg(target)});
+    runDispatch({QStringLiteral("movewindowpixel"), QStringLiteral("exact %1 %2,%3").arg(x).arg(y).arg(target)});
+    runDispatch({QStringLiteral("focuswindow"), target});
 }
 
 void TrayController::toggleWindow()
