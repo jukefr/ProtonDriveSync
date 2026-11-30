@@ -220,12 +220,27 @@ void TrayController::positionOnHyprland(int cx, int cy, int attempt)
     else
         y = qMax(availTop, availBottom - h);
 
+    const auto target = QStringLiteral("address:%1").arg(addr);
+    // Hyprland 0.56+ uses Lua dispatchers via `hyprctl eval`.
+    const auto lua = QStringLiteral(
+        "hl.dispatch(hl.dsp.window.float(\"%1\", true)); "
+        "hl.dispatch(hl.dsp.window.resize({ x = %2, y = %3, exact = true, window = \"%1\" })); "
+        "hl.dispatch(hl.dsp.window.move({ x = %4, y = %5, exact = true, window = \"%1\" })); "
+        "hl.dispatch(hl.dsp.window.bring_to_top(\"%1\"))")
+        .arg(target).arg(w).arg(h).arg(x).arg(y);
+    QProcess evalProc;
+    evalProc.start(QStringLiteral("hyprctl"), {QStringLiteral("eval"), lua});
+    if (evalProc.waitForFinished(500)) {
+        const auto out = evalProc.readAllStandardOutput();
+        if (evalProc.exitCode() == 0 && !out.startsWith("error:"))
+            return;
+    }
+    // Fallback for older Hyprland (< 0.56) string dispatchers.
     const auto runDispatch = [](const QStringList &args) {
         QProcess p;
         p.start(QStringLiteral("hyprctl"), QStringList{QStringLiteral("dispatch")} + args);
         p.waitForFinished(500);
     };
-    const auto target = QStringLiteral("address:%1").arg(addr);
     if (!isFloating)
         runDispatch({QStringLiteral("setfloating"), target});
     runDispatch({QStringLiteral("resizewindowpixel"), QStringLiteral("exact %1 %2,%3").arg(w).arg(h).arg(target)});
