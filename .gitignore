@@ -1,0 +1,9 @@
+/build/
+/dist/
+/pkgbuild/pkg/
+/pkgbuild/src/
+/pkgbuild/*.pkg.tar*
+__pycache__/
+*.pyc
+*.deb
+*.AppImage

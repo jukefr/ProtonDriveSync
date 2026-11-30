@@ -1,0 +1,14 @@
+[Unit]
+Description=ProtonDriveSync two-way folder sync
+After=graphical-session.target
+
+[Service]
+Type=exec
+Environment=PATH=/usr/bin
+ExecStart=/usr/bin/python3 /usr/share/protondrivesync/proton_folder_sync.py watch --pair-file %E/protondrivesync/pair.json
+Restart=on-failure
+RestartSec=30s
+UMask=0077
+
+[Install]
+WantedBy=default.target

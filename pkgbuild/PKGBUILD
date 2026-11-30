@@ -1,0 +1,26 @@
+pkgname=protondrivesync
+pkgver=0.2.0
+pkgrel=1
+conflicts=('protonsync')
+replaces=('protonsync')
+pkgdesc='Unofficial Proton Drive two-way desktop folder sync'
+arch=('x86_64')
+license=('custom')
+depends=('qt6-declarative' 'python' 'systemd' 'xdg-desktop-portal' 'xdg-utils' 'libsecret')
+optdepends=('gnome-keyring: Secret Service provider for Proton Drive sign-in'
+            'inotify-tools: detect local changes sooner than the periodic scan')
+# Bun's standalone executable contains an embedded program that strip removes.
+options=('!debug' '!strip')
+
+package() {
+    local root="$startdir/.."
+    install -Dm755 "$root/build/$pkgname" "$pkgdir/usr/bin/$pkgname"
+    install -Dm755 "$root/build/protondrivesync-sdk" "$pkgdir/usr/share/$pkgname/protondrivesync-sdk"
+    install -Dm644 "$root/vendor/proton-drive-sdk/LICENSE.md" "$pkgdir/usr/share/licenses/$pkgname/ProtonDriveSDK-MIT"
+    install -Dm644 "$root/proton_folder_sync.py" "$pkgdir/usr/share/$pkgname/proton_folder_sync.py"
+    install -Dm644 "$startdir/$pkgname.service" "$pkgdir/usr/lib/systemd/user/$pkgname.service"
+    install -Dm644 "$startdir/$pkgname.desktop" "$pkgdir/usr/share/applications/$pkgname.desktop"
+    install -Dm644 "$startdir/$pkgname-tray.desktop" "$pkgdir/etc/xdg/autostart/$pkgname-tray.desktop"
+    install -Dm644 "$startdir/$pkgname.svg" "$pkgdir/usr/share/icons/hicolor/scalable/apps/$pkgname.svg"
+    install -Dm644 "$root/LICENSE" "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
+}

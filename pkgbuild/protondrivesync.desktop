@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=ProtonDriveSync
+Comment=Sync a local folder with Proton Drive
+Exec=protondrivesync
+Icon=protondrivesync
+Terminal=false
+Type=Application
+Categories=Utility;FileTools;

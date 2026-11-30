@@ -1,0 +1,8 @@
+[Desktop Entry]
+Name=ProtonDriveSync Tray
+Comment=ProtonDriveSync taskbar status icon
+Exec=/usr/bin/protondrivesync --tray
+Icon=protondrivesync
+Terminal=false
+Type=Application
+X-GNOME-Autostart-enabled=true

@@ -1,0 +1,15 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+mkdir -p "$ROOT/build"
+SDK="$ROOT/vendor/proton-drive-sdk"
+if [ ! -f "$SDK/cli/bun.lock" ]; then
+    printf '%s\n' 'Initialize the Proton SDK: git submodule update --init --recursive' >&2
+    exit 1
+fi
+(cd "$SDK/cli" && bun install --frozen-lockfile)
+bun build --tsconfig-override "$ROOT/src/tsconfig.sdk.json" --compile \
+    "$ROOT/src/drive-sdk.ts" --outfile "$ROOT/build/protondrivesync-sdk"
+cd "$ROOT/build"
+qmake6 "$ROOT/protondrivesync.pro"
+make -j"$(nproc)"

@@ -1,0 +1,46 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+VERSION=${1:-0.2.0}
+OUT="$ROOT/dist/ProtonDriveSync-${VERSION}-x86_64.AppImage"
+
+"$ROOT/bin/build"
+mkdir -p "$ROOT/dist"
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+APPDIR="$WORK/AppDir"
+mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/protondrivesync" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+
+install -Dm755 "$ROOT/build/protondrivesync" "$APPDIR/usr/bin/protondrivesync"
+install -Dm755 "$ROOT/build/protondrivesync-sdk" "$APPDIR/usr/share/protondrivesync/protondrivesync-sdk"
+install -Dm644 "$ROOT/proton_folder_sync.py" "$APPDIR/usr/share/protondrivesync/proton_folder_sync.py"
+install -Dm644 "$ROOT/pkgbuild/protondrivesync.desktop" "$APPDIR/protondrivesync.desktop"
+install -Dm644 "$ROOT/pkgbuild/protondrivesync.desktop" "$APPDIR/usr/share/applications/protondrivesync.desktop"
+install -Dm644 "$ROOT/pkgbuild/protondrivesync.svg" "$APPDIR/protondrivesync.svg"
+install -Dm644 "$ROOT/pkgbuild/protondrivesync.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/protondrivesync.svg"
+
+cat > "$APPDIR/AppRun" <<'EOF'
+#!/bin/sh
+set -eu
+HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export PROTONDRIVESYNC_ENGINE="$HERE/usr/share/protondrivesync/proton_folder_sync.py"
+export PROTONDRIVESYNC_SDK="$HERE/usr/share/protondrivesync/protondrivesync-sdk"
+exec "$HERE/usr/bin/protondrivesync" "$@"
+EOF
+chmod 755 "$APPDIR/AppRun"
+
+TOOL=${APPIMAGETOOL:-}
+if [ -z "$TOOL" ]; then
+    if command -v appimagetool >/dev/null 2>&1; then
+        TOOL=$(command -v appimagetool)
+    else
+        TOOL="$WORK/appimagetool-x86_64.AppImage"
+        curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "$TOOL"
+        chmod 755 "$TOOL"
+    fi
+fi
+
+ARCH=x86_64 "$TOOL" --appimage-extract-and-run "$APPDIR" "$OUT"
+printf 'Built %s\n' "$OUT"

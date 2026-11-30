@@ -1,0 +1,3 @@
+[submodule "vendor/proton-drive-sdk"]
+	path = vendor/proton-drive-sdk
+	url = https://github.com/ProtonDriveApps/sdk.git

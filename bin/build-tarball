@@ -1,0 +1,48 @@
+#!/bin/sh
+set -eu
+ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+VERSION=${1:-0.2.0}
+OUT="$ROOT/dist/protondrivesync-${VERSION}-linux-x86_64.tar.gz"
+
+"$ROOT/bin/build"
+mkdir -p "$ROOT/dist"
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+
+STAGE="$WORK/protondrivesync-${VERSION}-linux-x86_64"
+mkdir -p "$STAGE"
+
+install -Dm755 "$ROOT/build/protondrivesync" "$STAGE/usr/bin/protondrivesync"
+install -Dm755 "$ROOT/build/protondrivesync-sdk" "$STAGE/usr/share/protondrivesync/protondrivesync-sdk"
+install -Dm644 "$ROOT/proton_folder_sync.py" "$STAGE/usr/share/protondrivesync/proton_folder_sync.py"
+install -Dm644 "$ROOT/pkgbuild/protondrivesync.service" "$STAGE/usr/lib/systemd/user/protondrivesync.service"
+install -Dm644 "$ROOT/pkgbuild/protondrivesync.desktop" "$STAGE/usr/share/applications/protondrivesync.desktop"
+install -Dm644 "$ROOT/pkgbuild/protondrivesync-tray.desktop" "$STAGE/etc/xdg/autostart/protondrivesync-tray.desktop"
+install -Dm644 "$ROOT/pkgbuild/protondrivesync.svg" "$STAGE/usr/share/icons/hicolor/scalable/apps/protondrivesync.svg"
+install -Dm644 "$ROOT/LICENSE" "$STAGE/LICENSE"
+install -Dm644 "$ROOT/vendor/proton-drive-sdk/LICENSE.md" "$STAGE/ProtonDriveSDK-MIT"
+install -Dm644 "$ROOT/README.md" "$STAGE/README.md"
+
+cat > "$STAGE/install.sh" <<'EOF'
+#!/bin/sh
+set -eu
+DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "$(id -u)" -ne 0 ]; then
+    echo "Run as root (for example: sudo ./install.sh)" >&2
+    exit 1
+fi
+cp -a "$DIR/usr/." /usr/
+cp -a "$DIR/etc/." /etc/
+if command -v update-desktop-database >/dev/null 2>&1; then
+    update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
+fi
+if command -v gtk-update-icon-cache >/dev/null 2>&1; then
+    gtk-update-icon-cache -q /usr/share/icons/hicolor >/dev/null 2>&1 || true
+fi
+echo "Installed ProtonDriveSync. Launch it from your app menu or run: protondrivesync"
+EOF
+chmod 755 "$STAGE/install.sh"
+
+tar -C "$WORK" --owner=0 --group=0 -czf "$OUT" "protondrivesync-${VERSION}-linux-x86_64"
+printf 'Built %s\n' "$OUT"

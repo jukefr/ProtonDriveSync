@@ -1,0 +1,18 @@
+{
+  "extends": "../vendor/proton-drive-sdk/cli/tsconfig.json",
+  "compilerOptions": {
+    "baseUrl": "../vendor/proton-drive-sdk/cli",
+    "paths": {
+      "proton-drive-sdk-account": ["../incubating/account/js/src/index.ts"],
+      "@protontech/drive-sdk": ["../client/js/src/index.ts"],
+      "@protontech/drive-sdk/*": ["../client/js/src/*"],
+      "@protontech/crypto": ["./node_modules/@protontech/crypto/src/index.ts"],
+      "@protontech/crypto/*": ["./node_modules/@protontech/crypto/src/*"],
+      "@noble/hashes/*": ["./node_modules/@noble/hashes/esm/*.js"],
+      "ky": ["./node_modules/ky/distribution/index.js"],
+      "ttag": ["./node_modules/ttag/dist/ttag.esm.min.mjs"]
+    },
+    "incremental": false
+  },
+  "include": ["drive-sdk.ts"]
+}

@@ -1,0 +1,109 @@
+#pragma once
+
+#include <QByteArray>
+#include <QObject>
+#include <QString>
+#include <QTimer>
+#include <QVariantList>
+#include <QVariantMap>
+
+#include <functional>
+
+class Backend : public QObject
+{
+    Q_OBJECT
+    Q_PROPERTY(QString folder READ folder NOTIFY changed)
+    Q_PROPERTY(QString folderName READ folderName NOTIFY changed)
+    Q_PROPERTY(QString remote READ remote WRITE setRemote NOTIFY changed)
+    Q_PROPERTY(QString status READ status NOTIFY changed)
+    Q_PROPERTY(QString syncState READ syncState NOTIFY changed)
+    Q_PROPERTY(int progressDone READ progressDone NOTIFY changed)
+    Q_PROPERTY(int progressTotal READ progressTotal NOTIFY changed)
+    Q_PROPERTY(QString log READ log NOTIFY changed)
+    Q_PROPERTY(QVariantList activityRows READ activityRows NOTIFY activityChanged)
+    Q_PROPERTY(QString connectionStatus READ connectionStatus NOTIFY changed)
+    Q_PROPERTY(bool checkingConnection READ checkingConnection NOTIFY changed)
+    Q_PROPERTY(bool connected READ connected NOTIFY changed)
+    Q_PROPERTY(bool busy READ busy NOTIFY changed)
+    Q_PROPERTY(bool active READ active NOTIFY changed)
+    Q_PROPERTY(bool approved READ approved NOTIFY changed)
+    Q_PROPERTY(bool propagateDeletions READ propagateDeletions WRITE setPropagateDeletions NOTIFY changed)
+    Q_PROPERTY(QString ignorePatterns READ ignorePatterns WRITE setIgnorePatterns NOTIFY changed)
+
+public:
+    explicit Backend(QObject *parent = nullptr);
+
+    QString folder() const { return m_folder; }
+    QString folderName() const;
+    QString remote() const;
+    QString status() const { return m_status; }
+    QString syncState() const { return m_syncState; }
+    int progressDone() const { return m_progressDone; }
+    int progressTotal() const { return m_progressTotal; }
+    QString log() const { return m_log; }
+    QVariantList activityRows() const { return m_activityRows; }
+    QString connectionStatus() const { return m_connectionStatus; }
+    bool checkingConnection() const { return m_checkingConnection; }
+    bool connected() const { return m_connected; }
+    bool busy() const { return m_busy; }
+    bool active() const { return m_active; }
+    bool approved() const { return m_approved; }
+    void setRemote(const QString &remote);
+    bool propagateDeletions() const { return m_propagateDeletions; }
+    void setPropagateDeletions(bool enabled);
+    QString ignorePatterns() const { return m_ignorePatterns; }
+    void setIgnorePatterns(const QString &patterns);
+
+    Q_INVOKABLE void chooseFolder();
+    Q_INVOKABLE void login();
+    Q_INVOKABLE void checkConnection();
+    Q_INVOKABLE void preview();
+    Q_INVOKABLE void start();
+    Q_INVOKABLE void stop();
+    Q_INVOKABLE void refresh();
+    Q_INVOKABLE void openDrive(const QString &uid);
+    Q_INVOKABLE void openDriveWeb();
+    Q_INVOKABLE void openLocalFolder();
+    Q_INVOKABLE void resetIgnorePatterns();
+
+signals:
+    void changed();
+    void activityChanged();
+
+private slots:
+    void folderResponse(uint response, const QVariantMap &results);
+
+private:
+    void disconnectFolderRequest();
+    void loadPair();
+    QString savePair() const;
+    void checkService(std::function<void(const QString &error)> done);
+    void changeService(bool enable);
+    void refresh(bool userInitiated);
+    void readJournal(bool background = false);
+    void setActivity(const QString &output);
+    void finish(const QString &status);
+
+    QString m_folder;
+    QString m_remote;
+    QString m_ignorePatterns;
+    QString m_status;
+    QString m_syncState = QStringLiteral("stopped");
+    int m_progressDone = 0;
+    int m_progressTotal = 0;
+    QString m_log;
+    QVariantList m_activityRows;
+    bool m_readHistory = false;
+    bool m_showingPreview = false;
+    QString m_connectionStatus;
+    bool m_checkingConnection = false;
+    bool m_connected = false;
+    QString m_requestPath;
+    QByteArray m_serviceState;
+    QTimer m_refreshTimer;
+    bool m_busy = false;
+    bool m_refreshing = false;
+    bool m_active = false;
+    bool m_approved = false;
+    bool m_propagateDeletions = true;
+};
