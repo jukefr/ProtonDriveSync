@@ -37,7 +37,7 @@ From the repository root:
 (cd pkgbuild && makepkg -f)
 ```
 
-Install only when requested, using `./bin/install` or `pacman -U`. Keep `!strip` in `PKGBUILD` because stripping Bun's standalone binary removes its embedded program. The last installed version in this session was `protondrivesync 0.2.0-1`; check `pacman -Q protondrivesync` and `systemctl --user is-active protondrivesync.service` instead of assuming their state. Do not start or enable `protondrivesync.service` as a side effect of a build.
+Install only when requested, using `./bin/install` or `pacman -U`. Keep `!strip` in `PKGBUILD` because stripping Bun's standalone binary removes its embedded program. The last installed version in this session was `protondrivesync 0.3.0-1`; check `pacman -Q protondrivesync` and `systemctl --user is-active protondrivesync.service` instead of assuming their state. Do not start or enable `protondrivesync.service` as a side effect of a build.
 
 Watch out for Linux's 15-character `comm` truncation: `protondrivesync` and `protondrivesync-sdk` share the same 15-character `comm` name, so never run `pkill -x protondrivesync` while the sync service is active or you will kill `protondrivesync-sdk` mid-transfer.
 

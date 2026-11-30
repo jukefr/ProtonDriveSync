@@ -14,21 +14,21 @@ Download the latest release from [GitHub Releases](https://github.com/jukefr/Pro
 
 - Arch Linux:
   ```sh
-  sudo pacman -U protondrivesync-0.2.0-1-x86_64.pkg.tar.zst
+  sudo pacman -U protondrivesync-0.3.0-1-x86_64.pkg.tar.zst
   ```
 - Debian / Ubuntu:
   ```sh
-  sudo apt install ./protondrivesync_0.2.0_amd64.deb
+  sudo apt install ./protondrivesync_0.3.0_amd64.deb
   ```
 - AppImage (bundles Qt 6 libraries and QML modules; requires `python3`, `systemd`, `libsecret`, `xdg-desktop-portal`, and `xdg-utils` on the host):
   ```sh
-  chmod +x ProtonDriveSync-0.2.0-x86_64.AppImage
-  ./ProtonDriveSync-0.2.0-x86_64.AppImage
+  chmod +x ProtonDriveSync-0.3.0-x86_64.AppImage
+  ./ProtonDriveSync-0.3.0-x86_64.AppImage
   ```
 - Generic Linux tarball:
   ```sh
-  tar -xzf protondrivesync-0.2.0-linux-x86_64.tar.gz
-  cd protondrivesync-0.2.0-linux-x86_64
+  tar -xzf protondrivesync-0.3.0-linux-x86_64.tar.gz
+  cd protondrivesync-0.3.0-linux-x86_64
   sudo ./install.sh
   ```
 
