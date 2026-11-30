@@ -99,7 +99,7 @@ void TrayController::showWindow()
     m_window->raise();
     m_window->requestActivate();
     if (isHyprland) {
-        QTimer::singleShot(35, this, [this, cx, cy] { positionOnHyprland(cx, cy); });
+        QTimer::singleShot(30, this, [this, cx, cy] { positionOnHyprland(cx, cy, 0); });
     }
 }
 
@@ -130,12 +130,12 @@ void TrayController::positionNearTray()
     m_window->setPosition(x, y);
 }
 
-void TrayController::positionOnHyprland(int cx, int cy)
+void TrayController::positionOnHyprland(int cx, int cy, int attempt)
 {
     if (!m_window || !m_window->isVisible())
         return;
 
-    // Locate our Hyprland client address by PID.
+    // Locate our Hyprland client address by PID (retry briefly while Wayland maps the surface).
     QProcess clientsProc;
     clientsProc.start(QStringLiteral("hyprctl"), {QStringLiteral("-j"), QStringLiteral("clients")});
     if (!clientsProc.waitForFinished(500))
@@ -151,25 +151,41 @@ void TrayController::positionOnHyprland(int cx, int cy)
             break;
         }
     }
-    if (addr.isEmpty())
+    if (addr.isEmpty()) {
+        if (attempt < 15) {
+            QTimer::singleShot(30, this, [this, cx, cy, attempt] {
+                positionOnHyprland(cx, cy, attempt + 1);
+            });
+        }
         return;
+    }
 
-    // Read focused monitor geometry & reserved taskbar margins.
+    // Read monitor geometry & reserved taskbar margins, preferring the monitor containing the click.
     QProcess monProc;
     monProc.start(QStringLiteral("hyprctl"), {QStringLiteral("-j"), QStringLiteral("monitors")});
     if (!monProc.waitForFinished(500))
         return;
     QJsonObject mon;
+    QJsonObject focusedMon;
     const auto mons = QJsonDocument::fromJson(monProc.readAllStandardOutput()).array();
     for (const auto &val : mons) {
         const auto obj = val.toObject();
-        if (obj.value("focused").toBool()) {
-            mon = obj;
-            break;
+        if (obj.value("focused").toBool())
+            focusedMon = obj;
+        if (cx >= 0 && cy >= 0) {
+            const double sc = obj.value("scale").toDouble(1.0) > 0 ? obj.value("scale").toDouble(1.0) : 1.0;
+            const int ox = obj.value("x").toInt();
+            const int oy = obj.value("y").toInt();
+            const int ow = qRound(obj.value("width").toInt() / sc);
+            const int oh = qRound(obj.value("height").toInt() / sc);
+            if (cx >= ox && cx < ox + ow && cy >= oy && cy < oy + oh) {
+                mon = obj;
+                break;
+            }
         }
     }
-    if (mon.isEmpty() && !mons.isEmpty())
-        mon = mons.first().toObject();
+    if (mon.isEmpty())
+        mon = !focusedMon.isEmpty() ? focusedMon : (mons.isEmpty() ? QJsonObject() : mons.first().toObject());
     if (mon.isEmpty())
         return;
 
@@ -209,6 +225,7 @@ void TrayController::positionOnHyprland(int cx, int cy)
         batch << QStringLiteral("dispatch setfloating address:%1").arg(addr);
     batch << QStringLiteral("dispatch resizewindowpixel exact %1 %2,address:%3").arg(w).arg(h).arg(addr);
     batch << QStringLiteral("dispatch movewindowpixel exact %1 %2,address:%3").arg(x).arg(y).arg(addr);
+    batch << QStringLiteral("dispatch focuswindow address:%1").arg(addr);
     QProcess::startDetached(QStringLiteral("hyprctl"), {QStringLiteral("--batch"), batch.join(QStringLiteral("; "))});
 }
 

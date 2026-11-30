@@ -1,6 +1,6 @@
 pkgname=protondrivesync
 pkgver=0.2.0
-pkgrel=2
+pkgrel=3
 conflicts=('protonsync')
 replaces=('protonsync')
 pkgdesc='Unofficial Proton Drive two-way desktop folder sync'
