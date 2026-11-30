@@ -5,7 +5,7 @@ conflicts=('protonsync')
 replaces=('protonsync')
 pkgdesc='Unofficial Proton Drive two-way desktop folder sync'
 arch=('x86_64')
-license=('custom')
+license=('GPL-3.0-or-later')
 depends=('qt6-declarative' 'python' 'systemd' 'xdg-desktop-portal' 'xdg-utils' 'libsecret')
 optdepends=('gnome-keyring: Secret Service provider for Proton Drive sign-in'
             'inotify-tools: detect local changes sooner than the periodic scan')

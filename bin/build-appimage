@@ -10,37 +10,54 @@ mkdir -p "$ROOT/dist"
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 
+TOOLS="$WORK/tools"
 APPDIR="$WORK/AppDir"
-mkdir -p "$APPDIR/usr/bin" "$APPDIR/usr/share/protondrivesync" "$APPDIR/usr/share/applications" "$APPDIR/usr/share/icons/hicolor/scalable/apps"
+mkdir -p "$TOOLS" "$APPDIR/usr/bin" "$APPDIR/usr/share/protondrivesync"
 
 install -Dm755 "$ROOT/build/protondrivesync" "$APPDIR/usr/bin/protondrivesync"
 install -Dm755 "$ROOT/build/protondrivesync-sdk" "$APPDIR/usr/share/protondrivesync/protondrivesync-sdk"
 install -Dm644 "$ROOT/proton_folder_sync.py" "$APPDIR/usr/share/protondrivesync/proton_folder_sync.py"
-install -Dm644 "$ROOT/pkgbuild/protondrivesync.desktop" "$APPDIR/protondrivesync.desktop"
-install -Dm644 "$ROOT/pkgbuild/protondrivesync.desktop" "$APPDIR/usr/share/applications/protondrivesync.desktop"
-install -Dm644 "$ROOT/pkgbuild/protondrivesync.svg" "$APPDIR/protondrivesync.svg"
-install -Dm644 "$ROOT/pkgbuild/protondrivesync.svg" "$APPDIR/usr/share/icons/hicolor/scalable/apps/protondrivesync.svg"
 
-cat > "$APPDIR/AppRun" <<'EOF'
+cat > "$WORK/AppRun" <<'EOF'
 #!/bin/sh
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+export QT_PLUGIN_PATH="$HERE/usr/plugins"
+export QML2_IMPORT_PATH="$HERE/usr/qml"
+export QML_IMPORT_PATH="$HERE/usr/qml"
 export PROTONDRIVESYNC_ENGINE="$HERE/usr/share/protondrivesync/proton_folder_sync.py"
 export PROTONDRIVESYNC_SDK="$HERE/usr/share/protondrivesync/protondrivesync-sdk"
 exec "$HERE/usr/bin/protondrivesync" "$@"
 EOF
-chmod 755 "$APPDIR/AppRun"
+chmod 755 "$WORK/AppRun"
 
-TOOL=${APPIMAGETOOL:-}
-if [ -z "$TOOL" ]; then
-    if command -v appimagetool >/dev/null 2>&1; then
-        TOOL=$(command -v appimagetool)
-    else
-        TOOL="$WORK/appimagetool-x86_64.AppImage"
-        curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o "$TOOL"
-        chmod 755 "$TOOL"
-    fi
-fi
+curl -fsSL "https://github.com/linuxdeploy/linuxdeploy/releases/download/continuous/linuxdeploy-x86_64.AppImage" \
+    -o "$TOOLS/linuxdeploy.AppImage"
+curl -fsSL "https://github.com/linuxdeploy/linuxdeploy-plugin-qt/releases/download/continuous/linuxdeploy-plugin-qt-x86_64.AppImage" \
+    -o "$TOOLS/linuxdeploy-plugin-qt.AppImage"
+chmod 755 "$TOOLS/linuxdeploy.AppImage" "$TOOLS/linuxdeploy-plugin-qt.AppImage"
 
-ARCH=x86_64 "$TOOL" --appimage-extract-and-run "$APPDIR" "$OUT"
+(cd "$TOOLS" && ./linuxdeploy.AppImage --appimage-extract >/dev/null && mv squashfs-root linuxdeploy)
+(cd "$TOOLS" && ./linuxdeploy-plugin-qt.AppImage --appimage-extract >/dev/null && mv squashfs-root linuxdeploy-plugin-qt)
+
+# Place linuxdeploy-plugin-qt next to linuxdeploy so --plugin qt discovers it.
+ln -sf "$TOOLS/linuxdeploy-plugin-qt/AppRun" "$TOOLS/linuxdeploy/usr/bin/linuxdeploy-plugin-qt"
+
+export ARCH=x86_64
+export QMAKE=/usr/bin/qmake6
+export QML_SOURCES_PATHS="$ROOT/src"
+export EXTRA_QT_PLUGINS="platforms;wayland-decoration-client;wayland-graphics-integration-client;wayland-shell-integration;platformthemes;iconengines;imageformats;tls"
+export LDAI_OUTPUT="$OUT"
+export NO_STRIP=1
+
+"$TOOLS/linuxdeploy/AppRun" \
+    --appdir "$APPDIR" \
+    -e "$APPDIR/usr/bin/protondrivesync" \
+    -d "$ROOT/pkgbuild/protondrivesync.desktop" \
+    -i "$ROOT/pkgbuild/protondrivesync.svg" \
+    --plugin qt \
+    --custom-apprun "$WORK/AppRun" \
+    --output appimage
+
 printf 'Built %s\n' "$OUT"

@@ -4,22 +4,50 @@ ProtonDriveSync is an unofficial Linux desktop app that keeps one local folder i
 
 It bundles the pinned [Proton Drive SDK](https://github.com/ProtonDriveApps/sdk) into a standalone helper binary and stores its own session in your desktop Secret Service keyring. You do not need rclone, the separate Proton Drive CLI, or a standalone Node/Bun runtime once the package is installed.
 
-## Install and set up
+## Install
 
-1. Clone this repository and initialize the SDK submodule:
-   ```sh
-   git submodule update --init --recursive
-   ```
-   Building requires `bun`, `qmake6`, `g++`, and `make`.
-2. Build and install the Arch package:
-   ```sh
-   ./bin/install
-   ```
-   Runtime dependencies are `qt6-declarative`, `python`, `systemd`, `xdg-desktop-portal`, `xdg-utils`, and `libsecret`. Install `gnome-keyring` (or another Secret Service provider) for session storage and `inotify-tools` for instant local change detection.
-3. Open ProtonDriveSync from your app launcher. On future logins, the taskbar tray icon starts automatically via `/etc/xdg/autostart/protondrivesync-tray.desktop`.
-4. Open Config, click Sign in, and finish signing in through your browser. Existing Proton CLI sessions are not imported.
-5. Pick a local folder and enter a Drive folder path under My files, such as `Projects` or `Work/Projects`. Click Preview to inspect what will sync. If the final Drive folder does not exist yet (and its parent does), Preview lists the planned creation and Start sync creates it. Try a small test folder before pointing it at your main workspace.
-6. Click Start sync to enable and start the background user service (`protondrivesync.service`).
+Download the latest release from [GitHub Releases](https://github.com/jukefr/ProtonDriveSync/releases):
+
+- Arch Linux:
+  ```sh
+  sudo pacman -U protondrivesync-0.2.0-1-x86_64.pkg.tar.zst
+  ```
+- Debian / Ubuntu:
+  ```sh
+  sudo apt install ./protondrivesync_0.2.0_amd64.deb
+  ```
+- AppImage (bundles Qt 6 libraries and QML modules; requires `python3`, `systemd`, `libsecret`, `xdg-desktop-portal`, and `xdg-utils` on the host):
+  ```sh
+  chmod +x ProtonDriveSync-0.2.0-x86_64.AppImage
+  ./ProtonDriveSync-0.2.0-x86_64.AppImage
+  ```
+- Generic Linux tarball:
+  ```sh
+  tar -xzf protondrivesync-0.2.0-linux-x86_64.tar.gz
+  cd protondrivesync-0.2.0-linux-x86_64
+  sudo ./install.sh
+  ```
+
+Install `gnome-keyring` (or another Secret Service provider) for session storage and `inotify-tools` for instant local change detection.
+
+### Build from source
+
+Building requires `bun`, `qmake6`, `g++`, and `make`:
+
+```sh
+git clone --recursive https://github.com/jukefr/ProtonDriveSync.git
+cd ProtonDriveSync
+./bin/install
+```
+
+You can also build standalone release packages locally with `./bin/build-deb`, `./bin/build-appimage`, and `./bin/build-tarball`.
+
+## First-time setup
+
+1. Open ProtonDriveSync from your app launcher. On future logins, the taskbar tray icon starts automatically via `/etc/xdg/autostart/protondrivesync-tray.desktop`.
+2. Open Config, click Sign in, and finish signing in through your browser. Existing Proton CLI sessions are not imported.
+3. Pick a local folder and enter a Drive folder path under My files, such as `Projects` or `Work/Projects`. Click Preview to inspect what will sync. If the final Drive folder does not exist yet (and its parent does), Preview lists the planned creation and Start sync creates it. Try a small test folder before pointing it at your main workspace.
+4. Click Start sync to enable and start the background user service (`protondrivesync.service`).
 
 ## Everyday use
 
@@ -57,3 +85,9 @@ The default exclusions are not a complete secret scanner. Keep your desktop keyr
 See [the macOS sync review](docs/macos-sync-review.md) for how the official Proton Drive macOS client handles event cursors and recovery, and what carries over to Linux.
 
 [DonnieDice's ProtonDrive Linux](https://github.com/DonnieDice/protondrive-linux/blob/main/docs/sync/live-sync-module.md) uses a similar watcher-plus-scan pattern with SQLite metadata. ProtonDriveSync tracks SHA-1 and Drive revision baselines in a private JSON snapshot instead of a time-based suppression window. No code was taken from that project.
+
+## License
+
+ProtonDriveSync is licensed under the GNU General Public License v3.0 or later ([LICENSE](LICENSE)). The bundled [Proton Drive SDK](https://github.com/ProtonDriveApps/sdk) is licensed under the MIT License.
+
+Proton Drive is a trademark of Proton AG. This app is unofficial and is not affiliated with Proton AG.
