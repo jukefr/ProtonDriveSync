@@ -7,8 +7,10 @@ Basic.ApplicationWindow {
     visible: true
     width: 400
     height: 580
-    minimumWidth: 360
-    minimumHeight: 460
+    minimumWidth: 400
+    maximumWidth: 400
+    minimumHeight: 580
+    maximumHeight: 580
     title: qsTr("ProtonDriveSync")
     color: base
     font.family: "Adwaita Sans"

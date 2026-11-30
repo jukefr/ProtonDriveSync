@@ -99,7 +99,7 @@ void TrayController::showWindow()
     m_window->raise();
     m_window->requestActivate();
     if (isHyprland) {
-        QTimer::singleShot(30, this, [this, cx, cy] { positionOnHyprland(cx, cy, 0); });
+        QTimer::singleShot(10, this, [this, cx, cy] { positionOnHyprland(cx, cy, 0); });
     }
 }
 
@@ -152,8 +152,8 @@ void TrayController::positionOnHyprland(int cx, int cy, int attempt)
         }
     }
     if (addr.isEmpty()) {
-        if (attempt < 15) {
-            QTimer::singleShot(30, this, [this, cx, cy, attempt] {
+        if (attempt < 25) {
+            QTimer::singleShot(15, this, [this, cx, cy, attempt] {
                 positionOnHyprland(cx, cy, attempt + 1);
             });
         }
