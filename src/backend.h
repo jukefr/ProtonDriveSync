@@ -8,19 +8,41 @@
 #include <QPointer>
 #include <QString>
 #include <QTimer>
-#include <QVariantList>
 #include <QVariantMap>
 
 #include <functional>
 
 class QProcess;
 
+struct ActivityItem {
+    QString path;
+    QString action;
+    QString label;
+    QString time;
+    QString uid;
+    bool folder = false;
+
+    bool operator==(const ActivityItem &other) const
+    {
+        return path == other.path && action == other.action && label == other.label
+            && time == other.time && uid == other.uid && folder == other.folder;
+    }
+    bool operator!=(const ActivityItem &other) const { return !(*this == other); }
+};
+
 class ActivityModel : public QAbstractListModel
 {
     Q_OBJECT
 
 public:
-    enum Role { DataRole = Qt::UserRole + 1 };
+    enum Role {
+        PathRole = Qt::UserRole + 1,
+        ActionRole,
+        LabelRole,
+        TimeRole,
+        UidRole,
+        FolderRole,
+    };
 
     explicit ActivityModel(QObject *parent = nullptr);
 
@@ -28,10 +50,11 @@ public:
     QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
     QHash<int, QByteArray> roleNames() const override;
 
-    void setRows(QVariantList rows);
+    const QList<ActivityItem> &rows() const { return m_rows; }
+    void setRows(QList<ActivityItem> rows);
 
 private:
-    QVariantList m_rows;
+    QList<ActivityItem> m_rows;
 };
 
 class Backend : public QObject
@@ -58,7 +81,7 @@ class Backend : public QObject
     Q_PROPERTY(QString ignorePatterns READ ignorePatterns WRITE setIgnorePatterns NOTIFY changed)
 
 public:
-    explicit Backend(QObject *parent = nullptr);
+    explicit Backend(bool startHidden = false, QObject *parent = nullptr);
 
     QString folder() const { return m_folder; }
     QString folderName() const;
@@ -116,7 +139,8 @@ private:
     void refresh(bool userInitiated);
     void readJournal(bool background = false, bool forceFull = false);
     void resetJournalState();
-    void applyActivity(const QString &output, bool incremental);
+    void applyActivityBytes(const QByteArray &outBytes, const QByteArray &errBytes,
+                            bool truncated, bool incremental);
     void setActivity(const QString &output);
     void updateRefreshInterval();
     void finish(const QString &status);
@@ -136,12 +160,12 @@ private:
     QString m_log;
     ActivityModel m_activityModel;
     QString m_journalCursor;
-    QList<QVariantMap> m_journalEvents;
     QJsonObject m_lastMatchedStatus;
     QJsonObject m_lastFallbackStatus;
     bool m_hasMatchedStatus = false;
     bool m_hasFallbackStatus = false;
     bool m_sawAnyInvocation = false;
+    bool m_loadedFullHistory = false;
     bool m_readHistory = false;
     bool m_showingPreview = false;
     bool m_windowVisible = true;

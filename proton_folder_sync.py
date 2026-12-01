@@ -4,11 +4,13 @@
 import argparse
 import collections
 import contextlib
+import ctypes
 from dataclasses import dataclass
 from datetime import datetime, timezone
 import errno
 import fcntl
 from fnmatch import fnmatchcase
+import gc
 import hashlib
 import json
 import os
@@ -50,11 +52,36 @@ UNSUPPORTED_NAME_REASON = (
 )
 
 
-@dataclass(frozen=True)
+@dataclass(frozen=True, slots=True)
 class CloudFile:
     uid: str
     revision: str
     sha1: str | None
+
+
+_MALLOC_TRIM = None
+
+
+def _release_unused_memory() -> None:
+    global _MALLOC_TRIM
+    gc.collect()
+    if sys.platform != 'linux':
+        return
+    if _MALLOC_TRIM is None:
+        try:
+            fn = ctypes.CDLL('libc.so.6').malloc_trim
+            fn.argtypes = [ctypes.c_size_t]
+            fn.restype = ctypes.c_int
+            _MALLOC_TRIM = fn
+        except (OSError, AttributeError):
+            _MALLOC_TRIM = False
+    if _MALLOC_TRIM:
+        _MALLOC_TRIM(0)
+
+
+def _load_json(path: Path) -> dict:
+    with path.open('r', encoding='utf-8') as fh:
+        return json.load(fh)
 
 
 def valid_component(name: str) -> bool:
@@ -375,12 +402,13 @@ def scan_cloud_tree(root: str, patterns: tuple[str, ...] = (), *,
     queue = [('', root_uid)]
     seen_uids = set()
     while queue:
-        if _ACTIVE_SESSION is not None and len(queue) > 1 and all(uid and NODE_UID.fullmatch(uid) for _, uid in queue):
-            batch_chunk = queue[:16]
-            queue = queue[16:]
+        chunk_start = max(0, len(queue) - 8)
+        if _ACTIVE_SESSION is not None and len(queue) > 1 and all(uid and NODE_UID.fullmatch(uid) for _, uid in queue[chunk_start:]):
+            batch_chunk = queue[chunk_start:]
+            del queue[chunk_start:]
             responses = _ACTIVE_SESSION.batch(
                 [{'command': 'list-children', 'args': [uid]} for _, uid in batch_chunk],
-                concurrency=16,
+                concurrency=8,
             )
             results = []
             for (parent, _uid), resp in zip(batch_chunk, responses):
@@ -389,7 +417,7 @@ def scan_cloud_tree(root: str, patterns: tuple[str, ...] = (), *,
                     raise CommandFailed('protondrivesync-sdk', 'list-children', 1, str(detail))
                 results.append((parent, resp['result']))
         else:
-            parent, folder_uid = queue.pop(0)
+            parent, folder_uid = queue.pop()
             if _ACTIVE_SESSION is not None and folder_uid and NODE_UID.fullmatch(folder_uid):
                 rows = proton('list-children', folder_uid)
             else:
@@ -583,7 +611,7 @@ def checked_transfer(command: str, *args: str) -> None:
 def save(path: Path, value: dict) -> None:
     with tempfile.NamedTemporaryFile(mode='w', dir=path.parent, delete=False) as tmp:
         try:
-            json.dump(value, tmp, sort_keys=True)
+            json.dump(value, tmp, sort_keys=True, separators=(',', ':'))
             tmp.flush()
             os.fsync(tmp.fileno())
             os.replace(tmp.name, path)
@@ -725,11 +753,11 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
     if not stat.S_ISDIR(local_stat.st_mode):
         raise RuntimeError('Local folder is unavailable')
     state_path = state_dir / 'index.json'
-    state = json.loads(state_path.read_text()) if state_path.exists() else None
+    state = _load_json(state_path) if state_path.exists() else None
     info = remote_folder(remote)
     if state is not None and (info is None or state['identity'] != [local_stat.st_dev, local_stat.st_ino, info['uid']]):
         raise RuntimeError('One of the selected folders is missing or has been replaced; stopped without transferring')
-    local_cache = dict(state.get('localCache', {})) if isinstance(state, dict) and isinstance(state.get('localCache'), dict) else {}
+    local_cache = state['localCache'] if isinstance(state, dict) and isinstance(state.get('localCache'), dict) else {}
     local_dirs: set[str] = set()
     local_skipped: dict[str, str] = {}
     local = scan_local(root, local_stat, ignore_patterns, replace_defaults=replace_defaults,
@@ -1334,7 +1362,9 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
         for rel_dir in list(prev_folders):
             if rel_dir not in local_dirs and rel_dir not in dirs and not ignored_path(rel_dir, ignore_patterns, replace_defaults=replace_defaults):
                 del prev_folders[rel_dir]
-        state['localCache'] = {rel: local_cache[rel] for rel in local if rel in local_cache}
+        for rel in [rel for rel in local_cache if rel not in local]:
+            del local_cache[rel]
+        state['localCache'] = local_cache
         if excluded:
             state['excludedFiles'] = sorted(excluded)
         else:
@@ -1801,9 +1831,10 @@ def watch_sync(folder: Path, remote: str, state_dir: Path, propagate_deletions: 
                ignore_patterns: tuple[str, ...] = (), *, replace_defaults: bool = False,
                resolve_conflicts: bool = False) -> None:
     index = state_dir / 'index.json'
-    checkpoint = json.loads(index.read_text()).get('driveEvents') if index.exists() else None
+    checkpoint = _load_json(index).get('driveEvents') if index.exists() else None
     if not valid_checkpoint(checkpoint):
         checkpoint = None
+    _release_unused_memory()
     next_poll = next_scan = 0.0
     poll_delay = EVENT_INTERVAL
     event_failures = 0
@@ -1875,11 +1906,13 @@ def watch_sync(folder: Path, remote: str, state_dir: Path, propagate_deletions: 
                         next_scan = time.monotonic() + interval
         if sync_failed:
             # Avoid retry loops from our own filesystem writes or a replayed event.
+            _release_unused_memory()
             time.sleep(min(interval, EVENT_INTERVAL))
             dirty = True
             continue
         publish_status()
         if not dirty:
+            _release_unused_memory()
             delay = max(0, min(next_poll, next_scan) - time.monotonic())
             if wait_for_local_change is _default_wait_for_local_change:
                 dirty = wait_for_local_change(events, delay, folder, ignore_patterns,

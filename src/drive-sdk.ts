@@ -7,10 +7,11 @@ import { open, unlink } from 'node:fs/promises';
 import { CryptoProxy } from '@protontech/crypto';
 import { Api as CryptoApi } from '@protontech/crypto/proxy/endpoint/api.ts';
 import {
-    DriveEventType, MemoryCache, OpenPGPCryptoWithCryptoProxy, ProtonDriveClient, ValidationError,
-    type CachedCryptoMaterial, type NodeEntity,
+    DriveEventType, OpenPGPCryptoWithCryptoProxy, ProtonDriveClient, ValidationError,
+    type NodeEntity,
 } from '@protontech/drive-sdk';
 import { LogLevel } from '@protontech/drive-sdk/telemetry';
+import { BoundedCryptoCache, BoundedEntitiesCache } from './sdk-cache';
 import { initApi } from '../vendor/proton-drive-sdk/cli/src/api';
 import { Credentials } from '../vendor/proton-drive-sdk/cli/src/credentials/credentials';
 import { parseStoredSnapshot } from '../vendor/proton-drive-sdk/cli/src/credentials/parseCredentials';
@@ -22,22 +23,12 @@ const quiet = () => {};
 const logger = { debug: quiet, info: quiet, warn: quiet, error: quiet };
 const appDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'protondrivesync-sdk');
 const config: Config = {
-    clientUidPrefix: 'sdk-js-protondrivesync', appVersion: 'external-drive-protondrivesync@0.4.2', sdkVersion: '0.22.2',
+    clientUidPrefix: 'sdk-js-protondrivesync', appVersion: 'external-drive-protondrivesync@0.4.3', sdkVersion: '0.22.2',
     authClientId: 'external-drive', baseUrl: 'drive-api.proton.me', accountUrl: 'account.proton.me',
     appDir, cacheDir: appDir, logDir: appDir, enablePersistedEvents: false, enableConsoleLog: false,
     enableMetrics: false, logLevel: LogLevel.ERROR, credentialsStore: CredentialsStoreType.Keychain, unsafeCache: false,
 };
 class SafeError extends Error {}
-
-class ResettableCache<T> {
-    private inner = new MemoryCache<T>();
-    async clear() { this.inner = new MemoryCache<T>(); }
-    setEntity(key: string, value: T, tags?: string[]) { return this.inner.setEntity(key, value, tags); }
-    getEntity(key: string) { return this.inner.getEntity(key); }
-    iterateEntities(keys: string[]) { return this.inner.iterateEntities(keys); }
-    iterateEntitiesByTag(tag: string) { return this.inner.iterateEntitiesByTag(tag); }
-    removeEntities(keys: string[]) { return this.inner.removeEntities(keys); }
-}
 
 async function openBrowser(url: string) {
     const parsed = new URL(url);
@@ -98,11 +89,12 @@ async function main([command, ...args]: string[]) {
         return { signedIn: credentials.isLoggedIn() };
     }
     if (!credentials.isLoggedIn()) throw new SafeError('Sign in from ProtonDriveSync Config first');
-    const entitiesCache = new ResettableCache<string>();
+    const entitiesCache = new BoundedEntitiesCache();
+    const cryptoCache = new BoundedCryptoCache((key) => CryptoProxy.clearKey({ key }));
     const sdk = new ProtonDriveClient({
         config: { baseUrl: config.baseUrl, clientUid: await getOrGenerateClientUid(config, logger) },
         httpClient, account: addresses, srpModule: srp,
-        entitiesCache, cryptoCache: new MemoryCache<CachedCryptoMaterial>(),
+        entitiesCache, cryptoCache,
         openPGPCryptoModule: new OpenPGPCryptoWithCryptoProxy(CryptoProxy),
         telemetry: { getLogger: () => logger, recordMetric: quiet },
     });
@@ -115,6 +107,7 @@ async function main([command, ...args]: string[]) {
             await entitiesCache.clear();
         }
         let parent = await sdk.getMyFilesRootFolder();
+        cryptoCache.pinNode(parent.uid);
         for (const name of parts) {
             if (parent.type !== 'folder') throw new SafeError('Drive path contains a non-folder');
             let match: NodeEntity | undefined;
@@ -136,7 +129,27 @@ async function main([command, ...args]: string[]) {
             uid: node.activeRevision.uid, claimedDigests: node.activeRevision.claimedDigests,
         },
     });
-    async function dispatch(cmd: string, cmdArgs: string[]): Promise<unknown> {
+    let clearedSinceGc = 0;
+    async function drainKeys(includeAll: boolean) {
+        clearedSinceGc += await cryptoCache.drainPendingKeys(includeAll);
+        if (clearedSinceGc >= 512) {
+            clearedSinceGc = 0;
+            if (typeof Bun !== 'undefined' && typeof Bun.gc === 'function') {
+                Bun.gc(includeAll);
+            }
+        }
+    }
+    async function collectNodes(nodes: AsyncIterable<NodeEntity>, allowFileKeyDrain: boolean) {
+        const shaped = [];
+        for await (const node of nodes) {
+            shaped.push(shape(node));
+            if (allowFileKeyDrain && cryptoCache.pendingFileKeyCount >= 64) {
+                await drainKeys(false);
+            }
+        }
+        return shaped;
+    }
+    async function dispatch(cmd: string, cmdArgs: string[], allowFileKeyDrain = false): Promise<unknown> {
         if (arities[cmd] !== cmdArgs.length || cmd === 'login' || cmd === 'serve') {
             throw new SafeError('Invalid SDK operation or arguments');
         }
@@ -144,7 +157,9 @@ async function main([command, ...args]: string[]) {
         switch (cmd) {
             case 'events': {
                 if ((target || a) && (!cursorId.test(target) || !cursorId.test(a))) throw new SafeError('Invalid Drive event checkpoint');
-                const scope = (await sdk.getMyFilesRootFolder()).treeEventScopeId;
+                const root = await sdk.getMyFilesRootFolder();
+                cryptoCache.pinNode(root.uid);
+                const scope = root.treeEventScopeId;
                 if (!cursorId.test(scope)) throw new SafeError('Drive did not provide an event scope');
                 let cursor = scope === target ? a : '';
                 let changed = false;
@@ -164,14 +179,14 @@ async function main([command, ...args]: string[]) {
             }
             case 'info': return shape(await resolve(target, true));
             case 'list': {
-                if (target === '/trash') return (await Array.fromAsync(sdk.iterateTrashedNodes())).map(shape);
+                if (target === '/trash') return await collectNodes(sdk.iterateTrashedNodes(), allowFileKeyDrain);
                 const folder = await resolve(target);
                 if (folder.type !== 'folder') throw new SafeError('Not a Drive folder');
-                return (await Array.fromAsync(sdk.iterateFolderChildren(folder.uid))).map(shape);
+                return await collectNodes(sdk.iterateFolderChildren(folder.uid), allowFileKeyDrain);
             }
             case 'list-children': {
                 if (!nodeId.test(target)) throw new SafeError('Invalid Drive folder ID');
-                return (await Array.fromAsync(sdk.iterateFolderChildren(target))).map(shape);
+                return await collectNodes(sdk.iterateFolderChildren(target), allowFileKeyDrain);
             }
             case 'is-trashed': {
                 if (!nodeId.test(target) || (a !== 'file' && a !== 'folder')) {
@@ -343,6 +358,11 @@ async function main([command, ...args]: string[]) {
                 const req = JSON.parse(line);
                 if (req && req.command === 'batch' && Array.isArray(req.items)) {
                     const limit = Math.max(1, Math.min(16, Number(req.concurrency) || 6));
+                    const readOnlyScan = req.items.every(
+                        (item: unknown) => !!item && typeof item === 'object'
+                            && ((item as { command?: unknown }).command === 'list-children'
+                                || (item as { command?: unknown }).command === 'list'),
+                    );
                     const results: unknown[] = new Array(req.items.length);
                     let next = 0;
                     const worker = async () => {
@@ -354,7 +374,7 @@ async function main([command, ...args]: string[]) {
                                 if (!item || typeof item.command !== 'string' || !Array.isArray(item.args) || !item.args.every((x: unknown) => typeof x === 'string')) {
                                     throw new SafeError('Invalid SDK request');
                                 }
-                                results[idx] = { ok: true, result: await dispatch(item.command, item.args) };
+                                results[idx] = { ok: true, result: await dispatch(item.command, item.args, readOnlyScan) };
                             } catch (error) {
                                 results[idx] = { ok: false, error: safeErrorMessage(error) };
                             }
@@ -367,16 +387,19 @@ async function main([command, ...args]: string[]) {
                 if (!req || typeof req.command !== 'string' || !Array.isArray(req.args) || !req.args.every((x: unknown) => typeof x === 'string')) {
                     throw new SafeError('Invalid SDK request');
                 }
-                const result = await dispatch(req.command, req.args);
+                const readOnlyScan = req.command === 'list-children' || req.command === 'list';
+                const result = await dispatch(req.command, req.args, readOnlyScan);
                 console.log(JSON.stringify({ ok: true, result }));
             } catch (error) {
                 console.log(JSON.stringify({ ok: false, error: safeErrorMessage(error) }));
+            } finally {
+                await drainKeys(true);
             }
         }
         return undefined;
     }
 
-    return await dispatch(command, args);
+    return await dispatch(command, args, command === 'list' || command === 'list-children');
 }
 
 process.umask(0o077);

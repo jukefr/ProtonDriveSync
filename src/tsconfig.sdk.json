@@ -14,5 +14,5 @@
     },
     "incremental": false
   },
-  "include": ["drive-sdk.ts"]
+  "include": ["drive-sdk.ts", "sdk-cache.ts"]
 }

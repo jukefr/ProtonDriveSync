@@ -28,6 +28,10 @@
 #include <memory>
 #include <utility>
 
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
+
 namespace {
 constexpr auto portal = "org.freedesktop.portal.Desktop";
 constexpr auto portalPath = "/org/freedesktop/portal/desktop";
@@ -35,7 +39,16 @@ constexpr auto requestInterface = "org.freedesktop.portal.Request";
 constexpr auto service = "protondrivesync.service";
 const auto drivePrefix = QStringLiteral("/my-files/");
 constexpr qsizetype logLimit = 4 * 1024 * 1024;
+constexpr qsizetype detailByteLimit = 64 * 1024;
+constexpr qsizetype maxActivityRows = 1000;
 constexpr char activityPrefix[] = "@protondrivesync ";
+
+void trimProcessMemory()
+{
+#if defined(__GLIBC__)
+    malloc_trim(0);
+#endif
+}
 
 QStringList defaultIgnorePatterns()
 {
@@ -265,21 +278,40 @@ QProcess *runCommand(QObject *owner, const QString &program, const QStringList &
     return process;
 }
 
-QString extractJournalCursor(QString &text)
+QString extractJournalCursor(QByteArray &bytes)
 {
-    static const QString prefix = QStringLiteral("-- cursor: ");
-    const auto trimmed = text.trimmed();
-    if (trimmed.isEmpty()) {
-        text.clear();
+    static constexpr QByteArrayView prefix("-- cursor: ");
+    qsizetype end = bytes.size();
+    while (end > 0 && (bytes.at(end - 1) == '\n' || bytes.at(end - 1) == '\r'
+                       || bytes.at(end - 1) == ' ' || bytes.at(end - 1) == '\t')) {
+        --end;
+    }
+    if (end == 0) {
+        bytes.clear();
         return {};
     }
-    const auto lastNewline = trimmed.lastIndexOf('\n');
-    const auto lastLine = lastNewline >= 0 ? trimmed.mid(lastNewline + 1) : trimmed;
+    const qsizetype lastNewline = bytes.lastIndexOf('\n', end - 1);
+    const qsizetype lineStart = lastNewline >= 0 ? lastNewline + 1 : 0;
+    const QByteArrayView lastLine(bytes.constData() + lineStart, end - lineStart);
     if (!lastLine.startsWith(prefix))
         return {};
-    const auto cursor = lastLine.mid(prefix.size()).trimmed();
-    text = lastNewline >= 0 ? trimmed.left(lastNewline) : QString();
+    const auto cursor = QString::fromUtf8(lastLine.sliced(prefix.size()).trimmed());
+    bytes.truncate(lastNewline >= 0 ? lastNewline : 0);
     return cursor;
+}
+
+void appendDetailTail(QByteArray &buf, QByteArrayView line)
+{
+    if (!buf.isEmpty())
+        buf.append('\n');
+    buf.append(line);
+    if (buf.size() > detailByteLimit * 2) {
+        const qsizetype cut = buf.indexOf('\n', buf.size() - detailByteLimit);
+        if (cut >= 0)
+            buf.remove(0, cut + 1);
+        else
+            buf.remove(0, buf.size() - detailByteLimit);
+    }
 }
 }
 
@@ -295,34 +327,67 @@ int ActivityModel::rowCount(const QModelIndex &parent) const
 
 QVariant ActivityModel::data(const QModelIndex &index, int role) const
 {
-    if (!index.isValid() || index.row() < 0 || index.row() >= m_rows.size() || role != DataRole)
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_rows.size())
         return {};
-    return m_rows.at(index.row());
+    const auto &item = m_rows.at(index.row());
+    switch (role) {
+    case PathRole: return item.path;
+    case ActionRole: return item.action;
+    case LabelRole: return item.label;
+    case TimeRole: return item.time;
+    case UidRole: return item.uid;
+    case FolderRole: return item.folder;
+    default: return {};
+    }
 }
 
 QHash<int, QByteArray> ActivityModel::roleNames() const
 {
-    return {{DataRole, QByteArrayLiteral("modelData")}};
+    return {
+        {PathRole, QByteArrayLiteral("itemPath")},
+        {ActionRole, QByteArrayLiteral("itemAction")},
+        {LabelRole, QByteArrayLiteral("itemLabel")},
+        {TimeRole, QByteArrayLiteral("itemTime")},
+        {UidRole, QByteArrayLiteral("itemUid")},
+        {FolderRole, QByteArrayLiteral("itemFolder")},
+    };
 }
 
-void ActivityModel::setRows(QVariantList rows)
+void ActivityModel::setRows(QList<ActivityItem> rows)
 {
     if (rows == m_rows)
         return;
-    if (!m_rows.isEmpty() && rows.size() > m_rows.size()) {
-        const qsizetype added = rows.size() - m_rows.size();
-        bool purePrepend = true;
-        for (qsizetype i = 0; i < m_rows.size(); ++i) {
-            if (rows.at(added + i) != m_rows.at(i)) {
-                purePrepend = false;
-                break;
-            }
+    if (!m_rows.isEmpty() && !rows.isEmpty()) {
+        qsizetype added = -1;
+        if (rows.size() > m_rows.size()) {
+            added = rows.size() - m_rows.size();
+        } else if (rows.size() == m_rows.size()) {
+            const auto idx = rows.indexOf(m_rows.constFirst());
+            if (idx > 0)
+                added = idx;
         }
-        if (purePrepend) {
-            beginInsertRows(QModelIndex(), 0, static_cast<int>(added - 1));
-            m_rows = std::move(rows);
-            endInsertRows();
-            return;
+        if (added > 0 && added < rows.size()) {
+            const qsizetype kept = rows.size() - added;
+            if (kept <= m_rows.size()) {
+                bool match = true;
+                for (qsizetype i = 0; i < kept; ++i) {
+                    if (rows.at(added + i) != m_rows.at(i)) {
+                        match = false;
+                        break;
+                    }
+                }
+                if (match) {
+                    if (kept < m_rows.size()) {
+                        beginRemoveRows(QModelIndex(), static_cast<int>(kept), static_cast<int>(m_rows.size() - 1));
+                        m_rows.resize(kept);
+                        endRemoveRows();
+                    }
+                    beginInsertRows(QModelIndex(), 0, static_cast<int>(added - 1));
+                    m_rows = std::move(rows);
+                    endInsertRows();
+                    return;
+                }
+            }
         }
     }
     beginResetModel();
@@ -330,9 +395,10 @@ void ActivityModel::setRows(QVariantList rows)
     endResetModel();
 }
 
-Backend::Backend(QObject *parent)
+Backend::Backend(bool startHidden, QObject *parent)
     : QObject(parent), m_ignorePatterns(defaultIgnorePatterns().join('\n')),
-      m_status(tr("Choose a folder and preview the sync."))
+      m_status(tr("Choose a folder and preview the sync.")),
+      m_windowVisible(!startHidden)
 {
     loadPair();
     auto *portalWatcher = new QDBusServiceWatcher(portal, QDBusConnection::sessionBus(),
@@ -389,8 +455,14 @@ void Backend::setWindowVisible(bool visible)
         return;
     m_windowVisible = visible;
     updateRefreshInterval();
-    if (visible && m_active && !m_busy && !m_refreshing)
-        refresh(false);
+    if (visible) {
+        if (!m_busy && !m_refreshing
+            && (m_active || (!m_loadedFullHistory && m_readHistory && !m_showingPreview))) {
+            refresh(false);
+        }
+    } else {
+        trimProcessMemory();
+    }
 }
 
 void Backend::setRemote(const QString &remote)
@@ -645,10 +717,12 @@ bool Backend::preview()
     }
     runCommand(this, "/usr/bin/python3", args,
                [this](const CommandResult &result) {
-        setActivity(result.text());
+        applyActivityBytes(result.out.bytes, result.err.bytes,
+                           result.out.truncated || result.err.truncated, false);
         m_approved = result.ok();
         finish(result.ok() ? tr("Preview complete. You can now start sync.")
                            : tr("Preview failed: %1").arg(result.diagnostic()));
+        trimProcessMemory();
     });
     return true;
 }
@@ -1002,7 +1076,7 @@ void Backend::refresh(bool userInitiated)
                     if (background)
                         emit changed();
                 }
-                readJournal(background, !background);
+                readJournal(background, !background || (m_windowVisible && !m_loadedFullHistory));
             } else {
                 complete(nextStatus);
             }
@@ -1021,7 +1095,7 @@ void Backend::refresh(bool userInitiated)
                         emit changed();
                 }
             }
-            readJournal(background, !background);
+            readJournal(background, !background || (m_windowVisible && !m_loadedFullHistory));
         }
     });
 }
@@ -1029,17 +1103,18 @@ void Backend::refresh(bool userInitiated)
 void Backend::readJournal(bool background, bool forceFull)
 {
     const bool incremental = background && !forceFull && !m_showingPreview && !m_journalCursor.isEmpty();
+    const bool fullWindowRead = !incremental && (m_windowVisible || m_loadedFullHistory);
     QStringList args{QStringLiteral("--user"), QStringLiteral("-u"), service};
     if (incremental) {
         args << (QStringLiteral("--after-cursor=") + m_journalCursor);
     } else {
-        args << QStringLiteral("-n") << QStringLiteral("10000");
+        args << QStringLiteral("-n") << (fullWindowRead ? QStringLiteral("10000") : QStringLiteral("1000"));
     }
     args << QStringLiteral("--no-pager") << QStringLiteral("-o") << QStringLiteral("cat")
          << QStringLiteral("--show-cursor");
 
     runCommand(this, "journalctl", args,
-               [this, background, incremental](const CommandResult &result) {
+               [this, background, incremental, fullWindowRead](const CommandResult &result) {
         if (background && m_busy) {
             m_refreshing = false;
             return;
@@ -1066,20 +1141,14 @@ void Backend::readJournal(bool background, bool forceFull)
         }
         if (background)
             m_refreshing = false;
+        if (fullWindowRead)
+            m_loadedFullHistory = true;
 
-        QString outText = QString::fromUtf8(result.out.bytes);
-        const auto cursor = extractJournalCursor(outText);
+        QByteArray outBytes = result.out.bytes;
+        const auto cursor = extractJournalCursor(outBytes);
         if (!cursor.isEmpty())
             m_journalCursor = cursor;
-        QString text = outText.trimmed();
-        const auto errText = QString::fromUtf8(result.err.bytes).trimmed();
-        if (!errText.isEmpty()) {
-            if (!text.isEmpty())
-                text += '\n';
-            text += errText;
-        }
-        if (result.out.truncated || result.err.truncated)
-            text.prepend(tr("[Earlier output omitted]") + '\n');
+        const bool hasText = !outBytes.trimmed().isEmpty() || !result.err.bytes.trimmed().isEmpty();
 
         const auto prevStatus = m_status;
         const auto prevSyncState = m_syncState;
@@ -1089,10 +1158,12 @@ void Backend::readJournal(bool background, bool forceFull)
         const auto prevConnStatus = m_connectionStatus;
         const auto prevLog = m_log;
 
-        if (!incremental || !text.isEmpty()
+        if (!incremental || hasText
             || (m_serviceState == "active" && !m_hasMatchedStatus && !m_hasFallbackStatus)) {
-            applyActivity(text, incremental);
+            applyActivityBytes(outBytes, result.err.bytes,
+                               result.out.truncated || result.err.truncated, incremental);
         }
+        outBytes.clear();
         updateRefreshInterval();
 
         const bool anyChanged = m_status != prevStatus || m_syncState != prevSyncState
@@ -1105,24 +1176,26 @@ void Backend::readJournal(bool background, bool forceFull)
         } else {
             finish(m_status);
         }
+        if (!incremental)
+            trimProcessMemory();
     });
 }
 
 void Backend::resetJournalState()
 {
     m_journalCursor.clear();
-    m_journalEvents.clear();
     m_lastMatchedStatus = {};
     m_lastFallbackStatus = {};
     m_hasMatchedStatus = false;
     m_hasFallbackStatus = false;
     m_sawAnyInvocation = false;
+    m_loadedFullHistory = false;
 }
 
-void Backend::applyActivity(const QString &output, bool incremental)
+void Backend::applyActivityBytes(const QByteArray &outBytes, const QByteArray &errBytes,
+                                 bool truncated, bool incremental)
 {
     if (!incremental) {
-        m_journalEvents.clear();
         m_lastMatchedStatus = {};
         m_lastFallbackStatus = {};
         m_hasMatchedStatus = false;
@@ -1130,15 +1203,33 @@ void Backend::applyActivity(const QString &output, bool incremental)
         m_sawAnyInvocation = false;
     }
 
-    QStringList details;
-    bool eventsAdded = false;
-    if (!output.isEmpty()) {
-        for (const auto &line : output.split('\n')) {
-            if (!line.startsWith(QLatin1StringView(activityPrefix))) {
-                details.append(line);
+    QByteArray detailBytes;
+    if (truncated)
+        detailBytes = tr("[Earlier output omitted]").toUtf8();
+
+    QList<ActivityItem> incoming;
+    static constexpr QByteArrayView prefix(activityPrefix, sizeof(activityPrefix) - 1);
+    const QLocale locale;
+
+    auto processChunk = [&](const QByteArray &chunk) {
+        qsizetype pos = 0;
+        const qsizetype size = chunk.size();
+        while (pos < size) {
+            qsizetype nl = chunk.indexOf('\n', pos);
+            const qsizetype end = nl >= 0 ? nl : size;
+            qsizetype lineEnd = end;
+            if (lineEnd > pos && chunk.at(lineEnd - 1) == '\r')
+                --lineEnd;
+            const QByteArrayView line(chunk.constData() + pos, lineEnd - pos);
+            pos = nl >= 0 ? nl + 1 : size;
+
+            if (!line.startsWith(prefix)) {
+                appendDetailTail(detailBytes, line);
                 continue;
             }
-            const auto event = QJsonDocument::fromJson(line.mid(sizeof(activityPrefix) - 1).toUtf8()).object();
+            const auto payload = line.sliced(prefix.size());
+            const auto event = QJsonDocument::fromJson(
+                QByteArray::fromRawData(payload.data(), payload.size())).object();
             if (event.value("remote").toString() != m_remote)
                 continue;
             if (event.contains("status")) {
@@ -1163,14 +1254,21 @@ void Backend::applyActivity(const QString &output, bool incremental)
                 continue;
             const auto stamp = QDateTime::fromString(event.value("time").toString(), Qt::ISODate);
             const auto uid = event.value("uid").toString();
-            m_journalEvents.append({{"path", path}, {"action", action}, {"label", label},
-                                    {"time", stamp.isValid() ? QLocale().toString(stamp.toLocalTime(), QLocale::ShortFormat) : QString()},
-                                    {"uid", validUid(uid) ? uid : QString()}, {"folder", event.value("folder").toBool()}});
-            eventsAdded = true;
+            incoming.append(ActivityItem{
+                path,
+                action,
+                label,
+                stamp.isValid() ? locale.toString(stamp.toLocalTime(), QLocale::ShortFormat) : QString(),
+                validUid(uid) ? uid : QString(),
+                event.value("folder").toBool(),
+            });
         }
-    }
-    if (!m_showingPreview && m_journalEvents.size() > 10000)
-        m_journalEvents.remove(0, m_journalEvents.size() - 10000);
+    };
+
+    if (!outBytes.isEmpty())
+        processChunk(outBytes);
+    if (!errBytes.isEmpty())
+        processChunk(errBytes);
 
     if (m_serviceState == "active" && !m_showingPreview) {
         const bool useMatched = m_hasMatchedStatus;
@@ -1223,15 +1321,13 @@ void Backend::applyActivity(const QString &output, bool incremental)
         }
     }
 
+    const auto detailText = QString::fromUtf8(detailBytes).trimmed();
     if (!incremental) {
-        m_log = details.join('\n').trimmed();
-    } else if (!details.isEmpty()) {
-        const auto chunk = details.join('\n').trimmed();
-        if (!chunk.isEmpty()) {
-            if (!m_log.isEmpty())
-                m_log += '\n';
-            m_log += chunk;
-        }
+        m_log = detailText;
+    } else if (!detailText.isEmpty()) {
+        if (!m_log.isEmpty())
+            m_log += '\n';
+        m_log += detailText;
     }
     if (m_log.size() > 32 * 1024) {
         m_log = m_log.right(32 * 1024);
@@ -1243,28 +1339,41 @@ void Backend::applyActivity(const QString &output, bool incremental)
             : tr("[Earlier log lines omitted]\n"));
     }
 
-    if (!incremental || eventsAdded) {
-        QVariantList rows;
-        QSet<QPair<QString, QString>> seen;
+    if (!incremental || !incoming.isEmpty()) {
         if (m_showingPreview) {
-            for (const auto &event : m_journalEvents)
-                rows.append(event);
+            m_activityModel.setRows(std::move(incoming));
         } else {
-            for (auto it = m_journalEvents.crbegin(); it != m_journalEvents.crend(); ++it) {
-                const auto key = qMakePair(it->value("path").toString(), it->value("action").toString());
+            QList<ActivityItem> rows;
+            rows.reserve(qMin<qsizetype>(maxActivityRows, incoming.size() + (incremental ? m_activityModel.rows().size() : 0)));
+            QSet<QPair<QString, QString>> seen;
+            for (auto it = incoming.crbegin(); it != incoming.crend(); ++it) {
+                const auto key = qMakePair(it->path, it->action);
                 if (seen.contains(key))
                     continue;
                 seen.insert(key);
                 rows.append(*it);
+                if (rows.size() >= maxActivityRows)
+                    break;
             }
+            if (incremental && rows.size() < maxActivityRows) {
+                for (const auto &existing : m_activityModel.rows()) {
+                    const auto key = qMakePair(existing.path, existing.action);
+                    if (seen.contains(key))
+                        continue;
+                    seen.insert(key);
+                    rows.append(existing);
+                    if (rows.size() >= maxActivityRows)
+                        break;
+                }
+            }
+            m_activityModel.setRows(std::move(rows));
         }
-        m_activityModel.setRows(std::move(rows));
     }
 }
 
 void Backend::setActivity(const QString &output)
 {
-    applyActivity(output, false);
+    applyActivityBytes(output.toUtf8(), {}, false, false);
 }
 
 void Backend::updateRefreshInterval()

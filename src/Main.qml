@@ -604,36 +604,41 @@ Basic.ApplicationWindow {
                 Keys.onEnterPressed: openCurrent()
                 Keys.onSpacePressed: openCurrent()
                 function openCurrent() {
-                    if (currentItem && currentItem.modelData.uid.length)
-                        backend.openDrive(currentItem.modelData.uid)
+                    if (currentItem && currentItem.itemUid.length)
+                        backend.openDrive(currentItem.itemUid)
                 }
                 Basic.ScrollBar.vertical: Basic.ScrollBar {}
                 delegate: Basic.ItemDelegate {
                     id: entry
-                    required property var modelData
+                    required property string itemPath
+                    required property string itemAction
+                    required property string itemLabel
+                    required property string itemTime
+                    required property string itemUid
+                    required property bool itemFolder
                     required property int index
-                    readonly property bool linked: modelData.uid.length > 0
-                    readonly property string destination: modelData.folder ? qsTr("Open folder in Proton Drive") : qsTr("Open file in Proton Drive")
-                    readonly property string parentPath: window.parentPathOf(modelData.path)
-                    readonly property color badgeColor: window.actionColor(modelData.action)
+                    readonly property bool linked: itemUid.length > 0
+                    readonly property string destination: itemFolder ? qsTr("Open folder in Proton Drive") : qsTr("Open file in Proton Drive")
+                    readonly property string parentPath: window.parentPathOf(itemPath)
+                    readonly property color badgeColor: window.actionColor(itemAction)
                     width: rows.width
                     height: parentPath.length > 0 ? 54 : 46
                     leftPadding: 12
                     rightPadding: 12
                     hoverEnabled: true
                     focusPolicy: Qt.NoFocus
-                    Accessible.name: modelData.path + ", " + modelData.label + ", " + modelData.time
+                    Accessible.name: itemPath + ", " + itemLabel + ", " + itemTime
                     Accessible.description: linked ? destination : ""
                     onClicked: {
                         rows.currentIndex = index
                         rows.forceActiveFocus()
                         if (linked)
-                            backend.openDrive(modelData.uid)
+                            backend.openDrive(itemUid)
                     }
                     HoverHandler { cursorShape: entry.linked ? Qt.PointingHandCursor : Qt.ArrowCursor }
                     Basic.ToolTip.visible: hovered
                     Basic.ToolTip.delay: 650
-                    Basic.ToolTip.text: modelData.path + (linked ? " — " + destination : "")
+                    Basic.ToolTip.text: itemPath + (linked ? " — " + destination : "")
                     background: Rectangle {
                         color: entry.down || (rows.activeFocus && rows.currentIndex === entry.index) ? "#3a3a3c"
                                : entry.hovered && entry.linked ? "#2f2f32" : "transparent"
@@ -651,7 +656,7 @@ Basic.ApplicationWindow {
                             Layout.fillWidth: true
                             spacing: 1
                             Copy {
-                                text: window.fileNameOf(entry.modelData.path)
+                                text: window.fileNameOf(entry.itemPath)
                                 Layout.fillWidth: true
                                 elide: Text.ElideMiddle
                                 font.weight: Font.Medium
@@ -670,15 +675,15 @@ Basic.ApplicationWindow {
                             Layout.alignment: Qt.AlignRight | Qt.AlignVCenter
                             Copy {
                                 Layout.alignment: Qt.AlignRight
-                                text: entry.modelData.label
+                                text: entry.itemLabel
                                 font.pixelSize: 12
                                 font.weight: Font.DemiBold
                                 color: entry.badgeColor
                             }
                             Caption {
                                 Layout.alignment: Qt.AlignRight
-                                visible: entry.modelData.time.length > 0
-                                text: entry.modelData.time
+                                visible: entry.itemTime.length > 0
+                                text: entry.itemTime
                                 wrapMode: Text.NoWrap
                                 font.pixelSize: 11
                             }

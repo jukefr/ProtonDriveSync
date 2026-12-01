@@ -4,6 +4,8 @@
 #include <QPointer>
 #include <QSystemTrayIcon>
 
+#include <functional>
+
 class Backend;
 class QAction;
 class QDBusServiceWatcher;
@@ -22,6 +24,7 @@ public:
 
     bool available() const { return m_available; }
     void setWindow(QWindow *window);
+    void setWindowFactory(std::function<QWindow *()> factory);
 
 signals:
     void availableChanged();
@@ -44,6 +47,7 @@ private:
 
     Backend *m_backend = nullptr;
     QPointer<QWindow> m_window;
+    std::function<QWindow *()> m_windowFactory;
     bool m_available = false;
     int m_retryAttempts = 0;
     int m_positionSeq = 0;

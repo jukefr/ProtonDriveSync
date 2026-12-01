@@ -220,6 +220,69 @@ class SessionLockTests(unittest.TestCase):
             self.assertIn("doc.txt", third)
             self.assertNotIn("transient.txt", third)
 
+    def test_cloud_file_uses_slots_and_release_memory_runs_cleanly(self):
+        cf = proton_folder_sync.CloudFile("u1", "r1", "a" * 40)
+        self.assertFalse(hasattr(cf, "__dict__"))
+        proton_folder_sync._release_unused_memory()
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "index.json"
+            payload = {"files": {"a.txt": ["a" * 40, "u1", "r1"]}, "folders": {}}
+            proton_folder_sync.save(path, payload)
+            raw = path.read_text()
+            self.assertNotIn(": ", raw)
+            self.assertEqual(proton_folder_sync._load_json(path), payload)
+
+    def test_scan_cloud_tree_traverses_depth_first_with_bounded_batch_size(self):
+        vol = "a" * 22
+        uid = lambda tag: f"{vol}~{tag.ljust(22, '0')}"
+        root_uid = uid("root")
+        tree = {
+            root_uid: [
+                {"uid": uid(f"d{i}"), "type": "folder", "name": {"ok": True, "value": f"d{i}"}}
+                for i in range(10)
+            ],
+            uid("d9"): [
+                {"uid": uid("d9sub"), "type": "folder", "name": {"ok": True, "value": "sub"}},
+            ],
+            uid("d9sub"): [
+                {
+                    "uid": uid("leaf"),
+                    "type": "file",
+                    "name": {"ok": True, "value": "leaf.txt"},
+                    "activeRevision": {"uid": uid("rev1"), "claimedDigests": {"sha1": "b" * 40}},
+                }
+            ],
+        }
+        for i in range(9):
+            tree[uid(f"d{i}")] = []
+
+        batch_calls = []
+
+        class FakeSession:
+            def batch(self, items, *, concurrency=6, timeout=3600):
+                batch_calls.append((concurrency, [it["args"][0] for it in items]))
+                return [{"ok": True, "result": tree[it["args"][0]]} for it in items]
+
+        def fake_proton(cmd, *args, **kwargs):
+            self.assertEqual(cmd, "list-children")
+            return tree[args[0]]
+
+        with (
+            mock.patch.object(proton_folder_sync, "_ACTIVE_SESSION", FakeSession()),
+            mock.patch.object(proton_folder_sync, "proton", side_effect=fake_proton),
+        ):
+            files, dirs, blocked = proton_folder_sync.scan_cloud_tree("/my-files/root", root_uid=root_uid)
+
+        self.assertEqual(blocked, {})
+        self.assertIn("d9/sub/leaf.txt", files)
+        self.assertIn("d9/sub", dirs)
+        # First batch pops the last 8 children of root (d2..d9) with concurrency=8.
+        self.assertEqual(batch_calls[0][0], 8)
+        self.assertEqual(len(batch_calls[0][1]), 8)
+        self.assertIn(uid("d9"), batch_calls[0][1])
+        # Depth-first: d9/sub is visited in the very next batch alongside remaining d0..d1.
+        self.assertIn(uid("d9sub"), batch_calls[1][1])
+
 
 if __name__ == "__main__":
     unittest.main()

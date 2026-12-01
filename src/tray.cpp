@@ -17,6 +17,7 @@
 #include <QPixmap>
 #include <QProcess>
 #include <QProcessEnvironment>
+#include <QQuickWindow>
 #include <QScreen>
 #include <QSize>
 #include <QTimer>
@@ -187,14 +188,29 @@ TrayController::~TrayController()
 void TrayController::setWindow(QWindow *window)
 {
     m_window = window;
-    if (m_window && m_backend) {
-        m_backend->setWindowVisible(m_window->isVisible());
-        connect(m_window, &QWindow::visibleChanged, m_backend, &Backend::setWindowVisible);
+    if (m_window) {
+        if (m_backend)
+            m_backend->setWindowVisible(m_window->isVisible());
+        connect(m_window, &QWindow::visibleChanged, this, [this](bool visible) {
+            if (m_backend)
+                m_backend->setWindowVisible(visible);
+            if (!visible) {
+                if (auto *quickWindow = qobject_cast<QQuickWindow *>(m_window.data()))
+                    quickWindow->releaseResources();
+            }
+        });
     }
+}
+
+void TrayController::setWindowFactory(std::function<QWindow *()> factory)
+{
+    m_windowFactory = std::move(factory);
 }
 
 void TrayController::showWindow()
 {
+    if (!m_window && m_windowFactory)
+        m_windowFactory();
     if (!m_window)
         return;
     const int seq = ++m_positionSeq;
@@ -365,9 +381,7 @@ void TrayController::positionOnHyprland(int cx, int cy, int attempt, int seq)
 
 void TrayController::toggleWindow()
 {
-    if (!m_window)
-        return;
-    if (!m_window->isVisible()) {
+    if (!m_window || !m_window->isVisible()) {
         showWindow();
         return;
     }

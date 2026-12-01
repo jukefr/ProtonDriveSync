@@ -14,21 +14,21 @@ Download the latest release from [GitHub Releases](https://github.com/jukefr/Pro
 
 - Arch Linux:
   ```sh
-  sudo pacman -U protondrivesync-0.4.2-1-x86_64.pkg.tar.zst
+  sudo pacman -U protondrivesync-0.4.3-1-x86_64.pkg.tar.zst
   ```
 - Debian / Ubuntu:
   ```sh
-  sudo apt install ./protondrivesync_0.4.2_amd64.deb
+  sudo apt install ./protondrivesync_0.4.3_amd64.deb
   ```
 - AppImage (bundles Qt 6 libraries and QML modules; requires `python3`, `systemd`, `libsecret`, `xdg-desktop-portal`, and `xdg-utils` on the host; keep the AppImage at a stable path because Start sync registers `~/.config/systemd/user/protondrivesync.service` pointing to it):
   ```sh
-  chmod +x ProtonDriveSync-0.4.2-x86_64.AppImage
-  ./ProtonDriveSync-0.4.2-x86_64.AppImage
+  chmod +x ProtonDriveSync-0.4.3-x86_64.AppImage
+  ./ProtonDriveSync-0.4.3-x86_64.AppImage
   ```
 - Generic Linux tarball:
   ```sh
-  tar -xzf protondrivesync-0.4.2-linux-x86_64.tar.gz
-  cd protondrivesync-0.4.2-linux-x86_64
+  tar -xzf protondrivesync-0.4.3-linux-x86_64.tar.gz
+  cd protondrivesync-0.4.3-linux-x86_64
   sudo ./install.sh
   ```
 
@@ -62,7 +62,7 @@ Closing the window hides it to the taskbar tray icon while syncing continues in 
 ## How syncing works
 
 - Local changes trigger a scan right away when `inotify-tools` is installed. Remote changes are polled from the Proton Drive volume event feed about every 30 seconds, with a 2-minute full-scan safety fallback.
-- Additions, single-side edits, unambiguous file renames and moves, and empty directories sync in both directions. Transfers run up to 6 files in parallel, and remote folder scans run up to 16 folders in parallel.
+- Additions, single-side edits, unambiguous file renames and moves, and empty directories sync in both directions. Transfers run up to 6 files in parallel, and remote folder scans run up to 8 folders in parallel with bounded in-memory SDK caches.
 - Downloads are staged in temporary directories and verified by SHA-1 before replacing local files. Replaced local files are backed up under `~/.local/state/proton-folder-sync` (or `$XDG_STATE_HOME`). Backups are not pruned automatically.
 - Symlinks and Proton-native Docs/Sheets are skipped. There are no online-only virtual files, FUSE mounts, or file-manager emblem badges.
 
