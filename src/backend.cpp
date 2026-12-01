@@ -283,6 +283,53 @@ QString extractJournalCursor(QString &text)
 }
 }
 
+ActivityModel::ActivityModel(QObject *parent)
+    : QAbstractListModel(parent)
+{
+}
+
+int ActivityModel::rowCount(const QModelIndex &parent) const
+{
+    return parent.isValid() ? 0 : static_cast<int>(m_rows.size());
+}
+
+QVariant ActivityModel::data(const QModelIndex &index, int role) const
+{
+    if (!index.isValid() || index.row() < 0 || index.row() >= m_rows.size() || role != DataRole)
+        return {};
+    return m_rows.at(index.row());
+}
+
+QHash<int, QByteArray> ActivityModel::roleNames() const
+{
+    return {{DataRole, QByteArrayLiteral("modelData")}};
+}
+
+void ActivityModel::setRows(QVariantList rows)
+{
+    if (rows == m_rows)
+        return;
+    if (!m_rows.isEmpty() && rows.size() > m_rows.size()) {
+        const qsizetype added = rows.size() - m_rows.size();
+        bool purePrepend = true;
+        for (qsizetype i = 0; i < m_rows.size(); ++i) {
+            if (rows.at(added + i) != m_rows.at(i)) {
+                purePrepend = false;
+                break;
+            }
+        }
+        if (purePrepend) {
+            beginInsertRows(QModelIndex(), 0, static_cast<int>(added - 1));
+            m_rows = std::move(rows);
+            endInsertRows();
+            return;
+        }
+    }
+    beginResetModel();
+    m_rows = std::move(rows);
+    endResetModel();
+}
+
 Backend::Backend(QObject *parent)
     : QObject(parent), m_ignorePatterns(defaultIgnorePatterns().join('\n')),
       m_status(tr("Choose a folder and preview the sync."))
@@ -348,7 +395,7 @@ void Backend::setWindowVisible(bool visible)
 
 void Backend::setRemote(const QString &remote)
 {
-    const auto fullPath = remote.isEmpty() || remote.startsWith(drivePrefix) ? remote : drivePrefix + remote;
+    const auto fullPath = remote.isEmpty() ? QString() : drivePrefix + remote;
     if (m_busy || m_active || m_remote == fullPath)
         return;
     m_remote = fullPath;
@@ -533,9 +580,12 @@ void Backend::setPropagateDeletions(bool enabled)
 
 void Backend::setIgnorePatterns(const QString &patterns)
 {
-    if (m_busy || m_active || m_ignorePatterns == patterns)
+    QString normalized = patterns;
+    normalized.replace(QStringLiteral("\r\n"), QStringLiteral("\n"));
+    normalized.replace('\r', '\n');
+    if (m_busy || m_active || m_ignorePatterns == normalized)
         return;
-    m_ignorePatterns = patterns;
+    m_ignorePatterns = normalized;
     m_approved = false;
     m_showingPreview = false;
     resetJournalState();
@@ -549,20 +599,22 @@ void Backend::resetIgnorePatterns()
     setIgnorePatterns(defaultIgnorePatterns().join('\n'));
 }
 
-void Backend::preview()
+bool Backend::preview()
 {
     if (m_busy || m_active)
-        return;
+        return false;
     m_approved = false;
     if (const auto error = patternError(m_ignorePatterns); !error.isEmpty()) {
         finish(error);
-        return;
+        return false;
     }
     if (m_folder.isEmpty() || remote().trimmed().isEmpty()) {
         finish(tr("Choose a local folder and enter a remote folder before previewing."));
-        return;
+        return false;
     }
     auto cleanRemote = remote().trimmed();
+    if (cleanRemote.startsWith(drivePrefix))
+        cleanRemote.remove(0, drivePrefix.size());
     while (cleanRemote.startsWith('/'))
         cleanRemote.remove(0, 1);
     while (cleanRemote.endsWith('/'))
@@ -572,7 +624,7 @@ void Backend::preview()
             return part.isEmpty() || part == "." || part == ".." || part != part.trimmed();
         })) {
         finish(tr("Enter a valid Drive folder path under My files, such as Projects or Work/Projects."));
-        return;
+        return false;
     }
     if (m_remote != drivePrefix + cleanRemote) {
         m_remote = drivePrefix + cleanRemote;
@@ -598,6 +650,7 @@ void Backend::preview()
         finish(result.ok() ? tr("Preview complete. You can now start sync.")
                            : tr("Preview failed: %1").arg(result.diagnostic()));
     });
+    return true;
 }
 
 void Backend::loadPair()
@@ -1205,10 +1258,7 @@ void Backend::applyActivity(const QString &output, bool incremental)
                 rows.append(*it);
             }
         }
-        if (rows != m_activityRows) {
-            m_activityRows = std::move(rows);
-            emit activityChanged();
-        }
+        m_activityModel.setRows(std::move(rows));
     }
 }
 

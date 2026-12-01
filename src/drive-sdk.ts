@@ -22,7 +22,7 @@ const quiet = () => {};
 const logger = { debug: quiet, info: quiet, warn: quiet, error: quiet };
 const appDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'protondrivesync-sdk');
 const config: Config = {
-    clientUidPrefix: 'sdk-js-protondrivesync', appVersion: 'external-drive-protondrivesync@0.4.0', sdkVersion: '0.22.2',
+    clientUidPrefix: 'sdk-js-protondrivesync', appVersion: 'external-drive-protondrivesync@0.4.1', sdkVersion: '0.22.2',
     authClientId: 'external-drive', baseUrl: 'drive-api.proton.me', accountUrl: 'account.proton.me',
     appDir, cacheDir: appDir, logDir: appDir, enablePersistedEvents: false, enableConsoleLog: false,
     enableMetrics: false, logLevel: LogLevel.ERROR, credentialsStore: CredentialsStoreType.Keychain, unsafeCache: false,

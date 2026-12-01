@@ -28,8 +28,8 @@ signals:
     void trayWaitTimedOut();
 
 public slots:
-    void showWindow();
-    void toggleWindow();
+    Q_SCRIPTABLE void showWindow();
+    Q_SCRIPTABLE void toggleWindow();
 
 private slots:
     void syncStateChanged();
@@ -40,12 +40,13 @@ private:
     void initTray();
     static QIcon makeIcon(const QString &syncState, int progressPct = -1);
     void positionNearTray();
-    void positionOnHyprland(int cx, int cy, int attempt = 0);
+    void positionOnHyprland(int cx, int cy, int attempt, int seq);
 
     Backend *m_backend = nullptr;
     QPointer<QWindow> m_window;
     bool m_available = false;
     int m_retryAttempts = 0;
+    int m_positionSeq = 0;
     QTimer *m_retryTimer = nullptr;
     QDBusServiceWatcher *m_trayWatcher = nullptr;
     QSystemTrayIcon *m_tray = nullptr;

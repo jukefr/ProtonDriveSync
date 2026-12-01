@@ -5,7 +5,6 @@
 #include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
-#include <QQuickStyle>
 #include <QWindow>
 #include "backend.h"
 #include "theme.h"
@@ -15,7 +14,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setApplicationName("ProtonDriveSync");
     app.setApplicationDisplayName("ProtonDriveSync");
-    app.setApplicationVersion("0.4.0");
+    app.setApplicationVersion("0.4.1");
     app.setDesktopFileName("protondrivesync");
     app.setWindowIcon(QIcon::fromTheme("protondrivesync"));
 
@@ -30,12 +29,11 @@ int main(int argc, char **argv) {
         return 0;
     }
 
-    QQuickStyle::setStyle("Material");
     Theme theme;
     Backend backend;
     TrayController tray(&backend);
     if (bus.isConnected())
-        bus.registerObject(QStringLiteral("/App"), &tray, QDBusConnection::ExportScriptableSlots | QDBusConnection::ExportAllSlots);
+        bus.registerObject(QStringLiteral("/App"), &tray, QDBusConnection::ExportScriptableSlots);
     app.setQuitOnLastWindowClosed(!tray.available() && !startInTray);
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("theme", &theme);

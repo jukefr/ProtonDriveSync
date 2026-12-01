@@ -52,12 +52,13 @@ class DecideTests(unittest.TestCase):
 
 class ValidComponentTests(unittest.TestCase):
     def test_accepts_single_components(self):
-        for name in ("report.txt", ".gitignore", "two words", "a..b", "café"):
+        for name in ("report.txt", ".gitignore", "two words", "a..b", "café",
+                     "invoice [2026].pdf", "[id].tsx", "a*b", "a?b", " a", "a "):
             with self.subTest(name=name):
                 self.assertTrue(valid_component(name))
 
     def test_rejects_invalid_components(self):
-        names = ("", ".", "..", "a/b", "a\\b", "a*b", "a?b", "a[b", "a]b", " a", "a ")
+        names = ("", ".", "..", "a/b", "a\\b", "x" * 256, "a" * 22 + "~" + "b" * 22, "\udcff")
         for name in names:
             with self.subTest(name=name):
                 self.assertFalse(valid_component(name))
@@ -149,6 +150,75 @@ class SessionLockTests(unittest.TestCase):
                                side_effect=proton_folder_sync.SessionBusy("busy")), \
              mock.patch("sys.argv", ["sync", "auth-check"]):
             self.assertEqual(proton_folder_sync.main(), 75)
+
+    def test_proton_session_drains_large_stderr_without_deadlocking(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            helper = Path(tmp) / "noisy-sdk.py"
+            helper.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "if sys.argv[1:] == ['serve']:\n"
+                "    for line in sys.stdin:\n"
+                "        req = json.loads(line)\n"
+                "        if req['command'] == 'noisy':\n"
+                "            # Write >128 KiB to stderr (larger than Linux's 64 KiB pipe buffer).\n"
+                "            sys.stderr.write(('warn line\\n') * 15000)\n"
+                "            sys.stderr.flush()\n"
+                "            print(json.dumps({'ok': True, 'result': {'noisy': True}}), flush=True)\n"
+                "        elif req['command'] == 'crash':\n"
+                "            sys.stderr.write('fatal stderr diagnostic\\n')\n"
+                "            sys.stderr.flush()\n"
+                "            sys.exit(2)\n"
+            )
+            helper.chmod(0o755)
+            env = {"PROTONDRIVESYNC_SDK": str(helper), "XDG_STATE_HOME": tmp}
+            with mock.patch.dict(os.environ, env, clear=False):
+                with proton_folder_sync.proton_session():
+                    self.assertEqual(proton_folder_sync.proton("noisy", timeout=5), {"noisy": True})
+                    with self.assertRaises(proton_folder_sync.CommandFailed) as ctx:
+                        proton_folder_sync.proton("crash", timeout=5)
+                    self.assertEqual(ctx.exception.detail, "fatal stderr diagnostic")
+
+    def test_scan_local_cache_detects_inode_ctime_replacement_and_skips_vanished_files(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp) / "local"
+            root.mkdir()
+            sub = root / "sub"
+            sub.mkdir()
+            outside = Path(tmp) / "outside"
+            outside.mkdir()
+            (root / "dir-link").symlink_to(outside, target_is_directory=True)
+            f = root / "doc.txt"
+            f.write_bytes(b"hello")
+            old_ns = time.time_ns() - 10_000_000_000
+            os.utime(f, ns=(old_ns, old_ns))
+            cache = {}
+            dirs = set()
+            first = proton_folder_sync.scan_local(root, stat_cache=cache, dirs_out=dirs)
+            self.assertEqual(dirs, {"", "sub"})
+
+            # Replace file atomically with same size AND same preserved mtime_ns, different content/inode.
+            replacement = root / ".tmp-replace"
+            replacement.write_bytes(b"world")
+            os.utime(replacement, ns=(old_ns, old_ns))
+            replacement.replace(f)
+            second = proton_folder_sync.scan_local(root, stat_cache=cache)
+            self.assertNotEqual(first["doc.txt"], second["doc.txt"])
+
+            # A transient file vanishing between stat and open must not abort the scan.
+            vanish = root / "transient.txt"
+            vanish.write_bytes(b"ephemeral")
+            real_read = proton_folder_sync.read_local
+
+            def vanishing_read(path, *args, **kwargs):
+                if path.name == "transient.txt":
+                    return None
+                return real_read(path, *args, **kwargs)
+
+            with mock.patch.object(proton_folder_sync, "read_local", side_effect=vanishing_read):
+                third = proton_folder_sync.scan_local(root, stat_cache=cache)
+            self.assertIn("doc.txt", third)
+            self.assertNotIn("transient.txt", third)
 
 
 if __name__ == "__main__":

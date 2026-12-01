@@ -2,6 +2,7 @@
 """Two-way file sync using the Proton Drive SDK and a Python local scanner."""
 
 import argparse
+import collections
 import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -20,6 +21,7 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 
@@ -43,6 +45,9 @@ NODE_UID = re.compile(fr'{UID_PART}~{UID_PART}')
 EVENT_ID = re.compile(r'[a-zA-Z0-9=_-]{1,256}')
 EVENT_INTERVAL = 30
 PASS_ERRORS = (OSError, ValueError, RuntimeError, subprocess.SubprocessError)
+UNSUPPORTED_NAME_REASON = (
+    'Unsupported filename (cannot contain slashes, backslashes, control characters, non-UTF-8 bytes, or exceed 255 characters)'
+)
 
 
 @dataclass(frozen=True)
@@ -54,9 +59,10 @@ class CloudFile:
 
 def valid_component(name: str) -> bool:
     return (
-        bool(name) and name not in ('.', '..') and name == name.strip()
+        bool(name) and name not in ('.', '..')
+        and len(name.encode('utf-16-le', errors='surrogatepass')) // 2 <= 255
         and not NODE_UID.fullmatch(name)
-        and not any(c in '/\\*?[]' or ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in name)
+        and not any(c in '/\\' or ord(c) < 32 or ord(c) == 127 or 0xD800 <= ord(c) <= 0xDFFF for c in name)
     )
 
 
@@ -189,33 +195,90 @@ class _ProtonSession:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
-            text=True,
-            bufsize=1,
+            bufsize=0,
         )
+        self._stdout_buf = bytearray()
+        self._stderr_lines: collections.deque[str] = collections.deque(maxlen=32)
+        self._stderr_thread: threading.Thread | None = None
+        if self.proc.stderr is not None:
+            self._stderr_thread = threading.Thread(
+                target=self._drain_stderr,
+                args=(self.proc.stderr, self._stderr_lines),
+                daemon=True,
+            )
+            self._stderr_thread.start()
+
+    @staticmethod
+    def _drain_stderr(pipe, lines: collections.deque[str]) -> None:
+        buf = bytearray()
+        try:
+            while True:
+                chunk = pipe.read(4096)
+                if not chunk:
+                    break
+                buf.extend(chunk)
+                while True:
+                    nl = buf.find(b'\n')
+                    if nl < 0:
+                        break
+                    line = bytes(buf[:nl]).decode('utf-8', 'replace').strip()
+                    del buf[:nl + 1]
+                    if line:
+                        lines.append(line)
+                if len(buf) > 16384:
+                    del buf[:-4096]
+            if buf:
+                line = bytes(buf).decode('utf-8', 'replace').strip()
+                if line:
+                    lines.append(line)
+        except OSError:
+            pass
+
+    def _read_line(self, label: str, timeout: int) -> bytes:
+        assert self.proc.stdout is not None
+        fd = self.proc.stdout.fileno()
+        deadline = time.monotonic() + timeout
+        while True:
+            nl = self._stdout_buf.find(b'\n')
+            if nl >= 0:
+                line = bytes(self._stdout_buf[:nl + 1])
+                del self._stdout_buf[:nl + 1]
+                return line
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                self.close()
+                raise subprocess.TimeoutExpired([str(self.helper), label], timeout)
+            ready, _, _ = select.select([fd], [], [], remaining)
+            if not ready:
+                self.close()
+                raise subprocess.TimeoutExpired([str(self.helper), label], timeout)
+            chunk = os.read(fd, 65536)
+            if not chunk:
+                if self._stdout_buf:
+                    line = bytes(self._stdout_buf)
+                    self._stdout_buf.clear()
+                    return line
+                return b''
+            self._stdout_buf.extend(chunk)
 
     def _request(self, payload_obj: dict, label: str, timeout: int) -> dict | list:
         if self.proc.poll() is not None or self.proc.stdin is None or self.proc.stdout is None:
             raise RuntimeError('Proton SDK session closed unexpectedly')
-        payload = json.dumps(payload_obj) + '\n'
+        payload = (json.dumps(payload_obj) + '\n').encode('utf-8')
         try:
             self.proc.stdin.write(payload)
             self.proc.stdin.flush()
         except OSError as exc:
             raise RuntimeError('Could not send request to Proton SDK session') from exc
-        ready, _, _ = select.select([self.proc.stdout], [], [], timeout)
-        if not ready:
-            self.close()
-            raise subprocess.TimeoutExpired([str(self.helper), label], timeout)
-        line = self.proc.stdout.readline()
-        if not line:
-            detail = ''
-            if self.proc.stderr is not None:
-                err_lines = self.proc.stderr.read().strip().splitlines()
-                detail = err_lines[-1] if err_lines else ''
+        raw_line = self._read_line(label, timeout)
+        if not raw_line:
+            if self._stderr_thread is not None:
+                self._stderr_thread.join(timeout=0.5)
+            detail = self._stderr_lines[-1] if self._stderr_lines else ''
             code = self.proc.wait(timeout=2) if self.proc.poll() is None else self.proc.returncode
             raise CommandFailed(self.helper.name, label, code or 1, detail)
         try:
-            resp = json.loads(line)
+            resp = json.loads(raw_line.decode('utf-8'))
         except ValueError as exc:
             raise RuntimeError(f'{self.helper.name} {label} did not return valid JSON') from exc
         if not isinstance(resp, dict) or resp.get('ok') is not True:
@@ -246,6 +309,8 @@ class _ProtonSession:
                 except subprocess.TimeoutExpired:
                     self.proc.kill()
                     self.proc.wait()
+        if self._stderr_thread is not None:
+            self._stderr_thread.join(timeout=1.0)
         for pipe in (self.proc.stdout, self.proc.stderr):
             if pipe is not None:
                 with contextlib.suppress(OSError):
@@ -340,11 +405,16 @@ def scan_cloud_tree(root: str, patterns: tuple[str, ...] = (), *,
                 if name in names:
                     raise RuntimeError(f'Duplicate Drive name in {parent!r}: {name!r}')
                 names.add(name)
-                if not valid_component(name) or ignored(name, patterns, replace_defaults=replace_defaults):
+                if ignored(name, patterns, replace_defaults=replace_defaults):
                     if nonempty_dirs is not None:
                         nonempty_dirs.add(parent)
                     continue
                 rel = f'{parent}/{name}' if parent else name
+                if not valid_component(name):
+                    blocked[rel] = UNSUPPORTED_NAME_REASON
+                    if nonempty_dirs is not None:
+                        nonempty_dirs.add(parent)
+                    continue
                 kind = node.get('type')
                 if kind == 'folder':
                     uid = node.get('uid')
@@ -374,14 +444,19 @@ def scan_cloud(root: str, patterns: tuple[str, ...] = (), *,
 
 def scan_local(root: Path, expected_root: os.stat_result | None = None,
                patterns: tuple[str, ...] = (), *, replace_defaults: bool = False,
-               stat_cache: dict[str, list] | None = None) -> dict[str, str]:
+               stat_cache: dict[str, list] | None = None,
+               dirs_out: set[str] | None = None,
+               skipped_out: dict[str, str] | None = None) -> dict[str, str]:
     def fail(exc: OSError) -> None:
-        raise exc
+        if not isinstance(exc, FileNotFoundError):
+            raise exc
 
-    def included(name: str) -> bool:
-        return valid_component(name) and not ignored(name, patterns, replace_defaults=replace_defaults)
+    def safe_rel(parent: str, name: str) -> str:
+        return (Path(parent) / name).as_posix().encode('utf-8', 'surrogateescape').decode('utf-8', 'replace')
 
     files = {}
+    if dirs_out is not None:
+        dirs_out.add('')
     safe_mtime_cutoff = time.time_ns() - 2_000_000_000
     root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
@@ -391,27 +466,53 @@ def scan_local(root: Path, expected_root: os.stat_result | None = None,
         walk = os.fwalk('.', topdown=True, onerror=fail, follow_symlinks=False, dir_fd=root_fd)
         with contextlib.closing(walk) as directories:
             for parent, subdirs, names, dir_fd in directories:
-                subdirs[:] = [name for name in subdirs if included(name)]
-                for name in names:
-                    if not included(name):
+                kept_subdirs = []
+                for name in subdirs:
+                    if ignored(name, patterns, replace_defaults=replace_defaults):
                         continue
-                    st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    if not valid_component(name):
+                        if skipped_out is not None:
+                            skipped_out[safe_rel(parent, name)] = UNSUPPORTED_NAME_REASON
+                        continue
+                    try:
+                        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if not stat.S_ISDIR(st.st_mode):
+                        continue
+                    kept_subdirs.append(name)
+                    if dirs_out is not None:
+                        dirs_out.add((Path(parent) / name).as_posix())
+                subdirs[:] = kept_subdirs
+                for name in names:
+                    if ignored(name, patterns, replace_defaults=replace_defaults):
+                        continue
+                    if not valid_component(name):
+                        if skipped_out is not None:
+                            skipped_out[safe_rel(parent, name)] = UNSUPPORTED_NAME_REASON
+                        continue
+                    try:
+                        st = os.stat(name, dir_fd=dir_fd, follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
                     if not stat.S_ISREG(st.st_mode):
                         continue
                     rel = (Path(parent) / name).as_posix()
                     cached = stat_cache.get(rel) if stat_cache is not None else None
-                    if (isinstance(cached, list) and len(cached) == 3
+                    if (isinstance(cached, list) and len(cached) == 5
                             and cached[0] == st.st_mtime_ns and cached[1] == st.st_size
+                            and cached[2] == st.st_ino and cached[3] == st.st_ctime_ns
                             and st.st_mtime_ns < safe_mtime_cutoff
-                            and isinstance(cached[2], str) and HEX_SHA1.fullmatch(cached[2])):
-                        files[rel] = cached[2]
+                            and isinstance(cached[4], str) and HEX_SHA1.fullmatch(cached[4])):
+                        files[rel] = cached[4]
                         continue
                     digest = read_local(Path(name), dir_fd=dir_fd)
                     if digest is None:
-                        raise RuntimeError(f'Local file disappeared during scan: {rel!r}')
+                        # Transient file vanished mid-walk; skip rather than aborting the whole pass.
+                        continue
                     files[rel] = digest
                     if stat_cache is not None:
-                        stat_cache[rel] = [st.st_mtime_ns, st.st_size, digest]
+                        stat_cache[rel] = [st.st_mtime_ns, st.st_size, st.st_ino, st.st_ctime_ns, digest]
         verify_local_root(root, identity)
         return files
     finally:
@@ -420,34 +521,9 @@ def scan_local(root: Path, expected_root: os.stat_result | None = None,
 
 def scan_local_dirs(root: Path, expected_root: os.stat_result | None = None,
                     patterns: tuple[str, ...] = (), *, replace_defaults: bool = False) -> set[str]:
-    def fail(exc: OSError) -> None:
-        raise exc
-
-    def included(name: str) -> bool:
-        return valid_component(name) and not ignored(name, patterns, replace_defaults=replace_defaults)
-
-    dirs = {''}
-    root_fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-    try:
-        identity = os.fstat(root_fd)
-        if expected_root is not None and not os.path.samestat(expected_root, identity):
-            raise RuntimeError('The selected local folder was replaced before scanning')
-        walk = os.fwalk('.', topdown=True, onerror=fail, follow_symlinks=False, dir_fd=root_fd)
-        with contextlib.closing(walk) as directories:
-            for parent, subdirs, _names, dir_fd in directories:
-                kept = []
-                for name in subdirs:
-                    if not included(name):
-                        continue
-                    if not stat.S_ISDIR(os.stat(name, dir_fd=dir_fd, follow_symlinks=False).st_mode):
-                        continue
-                    kept.append(name)
-                    dirs.add((Path(parent) / name).as_posix())
-                subdirs[:] = kept
-        verify_local_root(root, identity)
-        return dirs
-    finally:
-        os.close(root_fd)
+    dirs: set[str] = set()
+    scan_local(root, expected_root, patterns, replace_defaults=replace_defaults, dirs_out=dirs)
+    return dirs
 
 
 def ensure_local_dir(root: Path, expected_root: os.stat_result, rel_dir: str) -> None:
@@ -654,8 +730,10 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
     if state is not None and (info is None or state['identity'] != [local_stat.st_dev, local_stat.st_ino, info['uid']]):
         raise RuntimeError('One of the selected folders is missing or has been replaced; stopped without transferring')
     local_cache = dict(state.get('localCache', {})) if isinstance(state, dict) and isinstance(state.get('localCache'), dict) else {}
-    local = scan_local(root, local_stat, ignore_patterns, replace_defaults=replace_defaults, stat_cache=local_cache)
-    local_dirs = scan_local_dirs(root, local_stat, ignore_patterns, replace_defaults=replace_defaults)
+    local_dirs: set[str] = set()
+    local_skipped: dict[str, str] = {}
+    local = scan_local(root, local_stat, ignore_patterns, replace_defaults=replace_defaults,
+                       stat_cache=local_cache, dirs_out=local_dirs, skipped_out=local_skipped)
     nonempty_cloud_dirs: set[str] = set()
     if info is not None:
         cloud, dir_uids, blocked = scan_cloud_tree(
@@ -690,7 +768,8 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
         save(state_path, state)
     held = transferred = problems = 0
     root_uid = info['uid'] if info is not None else ''
-    for rel, reason in sorted(blocked.items()):
+    all_skipped = {**local_skipped, **blocked}
+    for rel, reason in sorted(all_skipped.items()):
         print(f'skipped: {rel!r} — {reason}', flush=True)
         # Docs deep links require a browser-specific account index.
         activity(remote, rel, 'skipped', uid=root_uid, folder=True)
@@ -1264,12 +1343,12 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
         if event_checkpoint is not None and not problems:
             state['driveEvents'] = event_checkpoint
         save(state_path, state)
-        print(f'Scan finished: {transferred} transferred, {held} held, {len(blocked)} unsupported, {problems} errors.', flush=True)
+        print(f'Scan finished: {transferred} transferred, {held} held, {len(all_skipped)} unsupported, {problems} errors.', flush=True)
         if problems:
             raise RuntimeError('Some transfers did not complete; see the activity log')
     else:
         print(f'Preview complete: {len(local)} local files, {len(cloud)} Drive files considered, '
-              f'{len(blocked)} unsupported. No files changed.')
+              f'{len(all_skipped)} unsupported. No files changed.')
     return held
 
 
@@ -1866,7 +1945,7 @@ def main() -> int:
     folder = Path(selected).expanduser().resolve(strict=True)
     remote = args.remote or f'{ROOT}/{folder.name}'
     if not folder.is_dir() or folder in (Path('/'), Path.home()) or not remote.startswith(ROOT + '/') or not all(
-        valid_component(part) for part in remote[len(ROOT) + 1:].split('/')
+        valid_component(part) and part == part.strip() for part in remote[len(ROOT) + 1:].split('/')
     ):
         parser.error('choose a local subfolder and a Drive folder under /my-files')
     state_root = Path(os.environ.get('XDG_STATE_HOME') or Path.home() / '.local/state') / 'proton-folder-sync'

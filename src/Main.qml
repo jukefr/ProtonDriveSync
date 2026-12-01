@@ -153,8 +153,8 @@ Basic.ApplicationWindow {
 
     Shortcut { sequence: "Ctrl+Q"; onActivated: Qt.quit() }
     Shortcut { sequence: "Escape"; enabled: tray.available && !help.opened && !details.opened && !remoteField.activeFocus && !patternsField.activeFocus; onActivated: window.hide() }
-    Shortcut { sequence: "Q"; enabled: !remoteField.activeFocus && !patternsField.activeFocus; onActivated: window.close() }
-    Shortcut { sequence: "?"; enabled: !remoteField.activeFocus && !patternsField.activeFocus; onActivated: help.opened ? help.close() : help.open() }
+    Shortcut { sequence: "Q"; enabled: !help.opened && !details.opened && !remoteField.activeFocus && !patternsField.activeFocus; onActivated: window.close() }
+    Shortcut { sequence: "?"; enabled: !details.opened && !remoteField.activeFocus && !patternsField.activeFocus; onActivated: help.opened ? help.close() : help.open() }
 
     header: Rectangle {
         implicitHeight: 54
@@ -554,7 +554,28 @@ Basic.ApplicationWindow {
                 anchors.fill: parent
                 anchors.margins: 1
                 clip: true
-                model: backend.activityRows
+                model: backend.activityModel
+                property real savedContentY: 0
+                property bool wasAtBeginning: true
+                Connections {
+                    target: backend.activityModel
+                    function onRowsAboutToBeInserted() {
+                        rows.wasAtBeginning = rows.atYBeginning
+                    }
+                    function onRowsInserted() {
+                        if (rows.wasAtBeginning)
+                            rows.positionViewAtBeginning()
+                    }
+                    function onModelAboutToBeReset() {
+                        rows.savedContentY = rows.contentY
+                    }
+                    function onModelReset() {
+                        if (rows.savedContentY > 0 && rows.count > 0) {
+                            var maxY = Math.max(0, rows.contentHeight - rows.height)
+                            rows.contentY = Math.min(rows.savedContentY, maxY)
+                        }
+                    }
+                }
                 activeFocusOnTab: count > 0
                 keyNavigationEnabled: true
                 Accessible.name: qsTr("Sync activity")
@@ -655,6 +676,8 @@ Basic.ApplicationWindow {
                     horizontalAlignment: Text.AlignHCenter
                     visible: rows.count === 0
                     text: backend.busy ? qsTr("Checking for activity…") :
+                        backend.active ? qsTr("No recent file activity yet.\nChanges will appear here as files sync.") :
+                        backend.canStart ? qsTr("No recent file activity yet.\nClick Resume sync or Preview below.") :
                         qsTr("No recent file activity yet.\nClick Preview to inspect your folder pair.")
                 }
             }
@@ -714,7 +737,7 @@ Basic.ApplicationWindow {
                 visible: !backend.active
                 suggested: !backend.canStart
                 enabled: window.canConfigure && window.hasPaths
-                onClicked: { window.activity = true; backend.preview() }
+                onClicked: if (backend.preview()) window.activity = true
             }
             Action {
                 visible: backend.active || backend.canStart

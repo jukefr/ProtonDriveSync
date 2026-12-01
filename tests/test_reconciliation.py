@@ -37,12 +37,18 @@ class LocalScannerTests(unittest.TestCase):
             (root / 'dir-link').symlink_to(outside, target_is_directory=True)
             (root / 'dir' / 'broken-link').symlink_to(outside / 'missing')
             os.mkfifo(root / 'fifo')
-            for name in ('.git', 'node_modules', '.env.private', 'unsafe[dir]'):
+            for name in ('.git', 'node_modules', '.env.private', 'bad\\dir'):
                 (root / name).mkdir()
                 (root / name / 'private.txt').write_bytes(b'do not index')
-            for name in ('.env', 'deploy.pem', 'unsafe*file', os.fsdecode(b'byte\xff')):
+            (root / '[Archive]').mkdir()
+            (root / '[Archive]' / 'invoice [2026].pdf').write_bytes(b'bracketed')
+            for name in ('.env', 'deploy.pem', 'bad\\file', os.fsdecode(b'byte\xff')):
                 (root / 'dir' / name).write_bytes(b'do not index')
-            self.assertEqual(engine.scan_local(root), {'dir/café.txt': sha(b'local bytes'), 'zero': sha(b'')})
+            self.assertEqual(engine.scan_local(root), {
+                '[Archive]/invoice [2026].pdf': sha(b'bracketed'),
+                'dir/café.txt': sha(b'local bytes'),
+                'zero': sha(b''),
+            })
 
 
 class FolderPairTests(unittest.TestCase):
@@ -767,3 +773,33 @@ class FolderPairTests(unittest.TestCase):
         self.assertNotIn('move', actions)
         self.assertIn('empty2.txt', self.cloud)
         self.assertNotIn('empty.txt', self.cloud)
+
+    def test_unsupported_local_and_remote_filenames_are_reported_as_skipped(self):
+        (self.root / 'invoice [2026].pdf').write_bytes(b'local pdf')
+        (self.root / 'bad\\file.txt').write_bytes(b'local backslash')
+        (self.root / 'bad\tdir').mkdir()
+        (self.root / 'bad\tdir' / 'nested.txt').write_bytes(b'nested')
+        (self.root / 'ok.txt').write_bytes(b'synced')
+
+        def proton_with_invalid_remote(action, *args, **kwargs):
+            if action == 'list' and args == (self.remote,):
+                rows = self.proton(action, *args, **kwargs)
+                rows.append({
+                    'name': {'ok': True, 'value': 'bad\\remote.txt'},
+                    'type': 'file',
+                    'uid': 'f' * 22 + '~' + sha(b'bad\\remote.txt')[:22],
+                    'activeRevision': {'uid': '1', 'claimedDigests': {'sha1': sha(b'remote')}},
+                })
+                return rows
+            return self.proton(action, *args, **kwargs)
+
+        with patch.object(engine, 'proton', proton_with_invalid_remote), contextlib.redirect_stdout(io.StringIO()) as out:
+            engine.sync(self.root, self.remote, self.state, preview=True)
+        preview_report = out.getvalue()
+        ev = events(preview_report)
+        self.assertEqual(ev['invoice [2026].pdf']['action'], 'will-upload')
+        self.assertEqual(ev['bad\\file.txt']['action'], 'skipped')
+        self.assertEqual(ev['bad\tdir']['action'], 'skipped')
+        self.assertEqual(ev['bad\\remote.txt']['action'], 'skipped')
+        self.assertIn('3 unsupported.', preview_report)
+        self.assertEqual(ev['ok.txt']['action'], 'will-upload')

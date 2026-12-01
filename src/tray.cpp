@@ -18,8 +18,12 @@
 #include <QProcess>
 #include <QProcessEnvironment>
 #include <QScreen>
+#include <QSize>
 #include <QTimer>
 #include <QWindow>
+
+#include <functional>
+#include <memory>
 
 namespace {
 QProcessEnvironment cleanHostEnv()
@@ -40,18 +44,48 @@ QProcessEnvironment cleanHostEnv()
     return env;
 }
 
-bool runHyprctl(const QStringList &args, QByteArray *stdoutOut = nullptr, int *exitCodeOut = nullptr)
+void runHyprctlAsync(QObject *owner, const QStringList &args,
+                     std::function<void(bool ok, const QByteArray &out, int exitCode)> done = {})
 {
-    QProcess proc;
-    proc.setProcessEnvironment(cleanHostEnv());
-    proc.start(QStringLiteral("hyprctl"), args);
-    if (!proc.waitForFinished(500))
-        return false;
-    if (stdoutOut)
-        *stdoutOut = proc.readAllStandardOutput();
-    if (exitCodeOut)
-        *exitCodeOut = proc.exitCode();
-    return true;
+    auto *proc = new QProcess(owner);
+    proc->setProcessEnvironment(cleanHostEnv());
+    proc->setStandardInputFile(QProcess::nullDevice());
+    auto finished = std::make_shared<bool>(false);
+    auto finish = [proc, finished, done = std::move(done)](bool ok, const QByteArray &out, int code) {
+        if (*finished)
+            return;
+        *finished = true;
+        proc->deleteLater();
+        if (done)
+            done(ok, out, code);
+    };
+    QObject::connect(proc, &QProcess::errorOccurred, owner,
+                     [finish](QProcess::ProcessError error) {
+        if (error == QProcess::FailedToStart)
+            finish(false, {}, -1);
+    });
+    QObject::connect(proc, &QProcess::finished, owner,
+                     [proc, finish](int exitCode, QProcess::ExitStatus status) {
+        finish(status == QProcess::NormalExit, proc->readAllStandardOutput(), exitCode);
+    });
+    QTimer::singleShot(1500, proc, [proc, finish] {
+        if (proc->state() != QProcess::NotRunning) {
+            proc->kill();
+            finish(false, {}, -1);
+        }
+    });
+    proc->start(QStringLiteral("hyprctl"), args);
+}
+
+QSize monitorLogicalSize(const QJsonObject &mon)
+{
+    const double sc = mon.value("scale").toDouble(1.0) > 0 ? mon.value("scale").toDouble(1.0) : 1.0;
+    const int rawW = mon.value("width").toInt();
+    const int rawH = mon.value("height").toInt();
+    // Odd Wayland wl_output_transform values (90/270 deg, including flipped) swap width and height.
+    const bool rotated = (mon.value("transform").toInt(0) % 2) != 0;
+    return QSize(qRound((rotated ? rawH : rawW) / sc),
+                 qRound((rotated ? rawW : rawH) / sc));
 }
 }
 
@@ -163,26 +197,32 @@ void TrayController::showWindow()
 {
     if (!m_window)
         return;
+    const int seq = ++m_positionSeq;
     const bool isHyprland = !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
-    int cx = -1, cy = -1;
-    if (isHyprland) {
-        QByteArray out;
-        if (runHyprctl({QStringLiteral("-j"), QStringLiteral("cursorpos")}, &out)) {
+    if (!isHyprland) {
+        positionNearTray();
+        m_window->show();
+        m_window->raise();
+        m_window->requestActivate();
+        return;
+    }
+    runHyprctlAsync(this, {QStringLiteral("-j"), QStringLiteral("cursorpos")},
+                    [this, seq](bool ok, const QByteArray &out, int) {
+        if (m_positionSeq != seq || !m_window || !m_window->isVisible())
+            return;
+        int cx = -1, cy = -1;
+        if (ok) {
             const auto obj = QJsonDocument::fromJson(out).object();
             if (obj.contains("x") && obj.contains("y")) {
                 cx = obj.value("x").toInt();
                 cy = obj.value("y").toInt();
             }
         }
-    }
-    if (!isHyprland)
-        positionNearTray();
+        positionOnHyprland(cx, cy, 0, seq);
+    });
     m_window->show();
     m_window->raise();
     m_window->requestActivate();
-    if (isHyprland) {
-        QTimer::singleShot(10, this, [this, cx, cy] { positionOnHyprland(cx, cy, 0); });
-    }
 }
 
 void TrayController::positionNearTray()
@@ -212,127 +252,169 @@ void TrayController::positionNearTray()
     m_window->setPosition(x, y);
 }
 
-void TrayController::positionOnHyprland(int cx, int cy, int attempt)
+void TrayController::positionOnHyprland(int cx, int cy, int attempt, int seq)
 {
-    if (!m_window || !m_window->isVisible())
+    if (m_positionSeq != seq || !m_window || !m_window->isVisible())
         return;
 
     // Locate our Hyprland client address by PID (retry briefly while Wayland maps the surface).
-    QByteArray clientsOut;
-    if (!runHyprctl({QStringLiteral("-j"), QStringLiteral("clients")}, &clientsOut))
-        return;
-    QString addr;
-    bool isFloating = false;
-    const qint64 myPid = QCoreApplication::applicationPid();
-    for (const auto &val : QJsonDocument::fromJson(clientsOut).array()) {
-        const auto obj = val.toObject();
-        if (obj.value("pid").toVariant().toLongLong() == myPid) {
-            addr = obj.value("address").toString();
-            isFloating = obj.value("floating").toBool();
-            break;
-        }
-    }
-    if (addr.isEmpty()) {
-        if (attempt < 25) {
-            QTimer::singleShot(15, this, [this, cx, cy, attempt] {
-                positionOnHyprland(cx, cy, attempt + 1);
-            });
-        }
-        return;
-    }
-
-    // Read monitor geometry & reserved taskbar margins, preferring the monitor containing the click.
-    QByteArray monOut;
-    if (!runHyprctl({QStringLiteral("-j"), QStringLiteral("monitors")}, &monOut))
-        return;
-    QJsonObject mon;
-    QJsonObject focusedMon;
-    const auto mons = QJsonDocument::fromJson(monOut).array();
-    for (const auto &val : mons) {
-        const auto obj = val.toObject();
-        if (obj.value("focused").toBool())
-            focusedMon = obj;
-        if (cx >= 0 && cy >= 0) {
-            const double sc = obj.value("scale").toDouble(1.0) > 0 ? obj.value("scale").toDouble(1.0) : 1.0;
-            const int ox = obj.value("x").toInt();
-            const int oy = obj.value("y").toInt();
-            const int ow = qRound(obj.value("width").toInt() / sc);
-            const int oh = qRound(obj.value("height").toInt() / sc);
-            if (cx >= ox && cx < ox + ow && cy >= oy && cy < oy + oh) {
-                mon = obj;
+    runHyprctlAsync(this, {QStringLiteral("-j"), QStringLiteral("clients")},
+                    [this, cx, cy, attempt, seq](bool ok, const QByteArray &clientsOut, int) {
+        if (!ok || m_positionSeq != seq || !m_window || !m_window->isVisible())
+            return;
+        QString addr;
+        bool isFloating = false;
+        const qint64 myPid = QCoreApplication::applicationPid();
+        for (const auto &val : QJsonDocument::fromJson(clientsOut).array()) {
+            const auto obj = val.toObject();
+            if (obj.value("pid").toVariant().toLongLong() == myPid) {
+                addr = obj.value("address").toString();
+                isFloating = obj.value("floating").toBool();
                 break;
             }
         }
-    }
-    if (mon.isEmpty())
-        mon = !focusedMon.isEmpty() ? focusedMon : (mons.isEmpty() ? QJsonObject() : mons.first().toObject());
-    if (mon.isEmpty())
-        return;
-
-    const double scale = mon.value("scale").toDouble(1.0) > 0 ? mon.value("scale").toDouble(1.0) : 1.0;
-    const int mx = mon.value("x").toInt();
-    const int my = mon.value("y").toInt();
-    const int mw = qRound(mon.value("width").toInt() / scale);
-    const int mh = qRound(mon.value("height").toInt() / scale);
-    const auto res = mon.value("reserved").toArray();
-    const int rLeft = res.size() > 0 ? res[0].toInt() : 0;
-    const int rTop = res.size() > 1 ? res[1].toInt() : 0;
-    const int rRight = res.size() > 2 ? res[2].toInt() : 0;
-    const int rBottom = res.size() > 3 ? res[3].toInt() : 0;
-
-    const int w = 400;
-    const int h = 580;
-    constexpr int margin = 8;
-    const int availLeft = mx + rLeft + margin;
-    const int availRight = mx + mw - rRight - margin;
-    const int availTop = my + rTop + margin;
-    const int availBottom = my + mh - rBottom - margin;
-
-    if (cx < 0 || cy < 0) {
-        cx = availRight - w / 2;
-        cy = availTop;
-    }
-
-    int x = qBound(availLeft, cx - w / 2, qMax(availLeft, availRight - w));
-    int y;
-    if (cy < my + mh / 2)
-        y = availTop;
-    else
-        y = qMax(availTop, availBottom - h);
-
-    const auto target = QStringLiteral("address:%1").arg(addr);
-    // Hyprland 0.56+ uses Lua dispatchers via `hyprctl eval`.
-    const auto lua = QStringLiteral(
-        "hl.dispatch(hl.dsp.window.float(\"%1\", true)); "
-        "hl.dispatch(hl.dsp.window.resize({ x = %2, y = %3, exact = true, window = \"%1\" })); "
-        "hl.dispatch(hl.dsp.window.move({ x = %4, y = %5, exact = true, window = \"%1\" })); "
-        "hl.dispatch(hl.dsp.window.bring_to_top(\"%1\"))")
-        .arg(target).arg(w).arg(h).arg(x).arg(y);
-    QByteArray evalOut;
-    int evalCode = -1;
-    if (runHyprctl({QStringLiteral("eval"), lua}, &evalOut, &evalCode)) {
-        if (evalCode == 0 && !evalOut.startsWith("error:"))
+        if (addr.isEmpty()) {
+            if (attempt < 25) {
+                QTimer::singleShot(15, this, [this, cx, cy, attempt, seq] {
+                    positionOnHyprland(cx, cy, attempt + 1, seq);
+                });
+            }
             return;
-    }
-    // Fallback for older Hyprland (< 0.56) string dispatchers.
-    const auto runDispatch = [](const QStringList &args) {
-        runHyprctl(QStringList{QStringLiteral("dispatch")} + args);
-    };
-    if (!isFloating)
-        runDispatch({QStringLiteral("setfloating"), target});
-    runDispatch({QStringLiteral("resizewindowpixel"), QStringLiteral("exact %1 %2,%3").arg(w).arg(h).arg(target)});
-    runDispatch({QStringLiteral("movewindowpixel"), QStringLiteral("exact %1 %2,%3").arg(x).arg(y).arg(target)});
-    runDispatch({QStringLiteral("focuswindow"), target});
+        }
+
+        // Read monitor geometry & reserved taskbar margins, preferring the monitor containing the click.
+        runHyprctlAsync(this, {QStringLiteral("-j"), QStringLiteral("monitors")},
+                        [this, cx, cy, seq, addr, isFloating](bool monOk, const QByteArray &monOut, int) {
+            if (!monOk || m_positionSeq != seq || !m_window || !m_window->isVisible())
+                return;
+            QJsonObject mon;
+            QJsonObject focusedMon;
+            const auto mons = QJsonDocument::fromJson(monOut).array();
+            for (const auto &val : mons) {
+                const auto obj = val.toObject();
+                if (obj.value("focused").toBool())
+                    focusedMon = obj;
+                if (cx >= 0 && cy >= 0) {
+                    const int ox = obj.value("x").toInt();
+                    const int oy = obj.value("y").toInt();
+                    const QSize sz = monitorLogicalSize(obj);
+                    if (cx >= ox && cx < ox + sz.width() && cy >= oy && cy < oy + sz.height()) {
+                        mon = obj;
+                        break;
+                    }
+                }
+            }
+            if (mon.isEmpty())
+                mon = !focusedMon.isEmpty() ? focusedMon : (mons.isEmpty() ? QJsonObject() : mons.first().toObject());
+            if (mon.isEmpty())
+                return;
+
+            const int mx = mon.value("x").toInt();
+            const int my = mon.value("y").toInt();
+            const QSize logical = monitorLogicalSize(mon);
+            const int mw = logical.width();
+            const int mh = logical.height();
+            const auto res = mon.value("reserved").toArray();
+            const int rLeft = res.size() > 0 ? res[0].toInt() : 0;
+            const int rTop = res.size() > 1 ? res[1].toInt() : 0;
+            const int rRight = res.size() > 2 ? res[2].toInt() : 0;
+            const int rBottom = res.size() > 3 ? res[3].toInt() : 0;
+
+            const int w = 400;
+            const int h = 580;
+            constexpr int margin = 8;
+            const int availLeft = mx + rLeft + margin;
+            const int availRight = mx + mw - rRight - margin;
+            const int availTop = my + rTop + margin;
+            const int availBottom = my + mh - rBottom - margin;
+
+            int anchorX = cx;
+            int anchorY = cy;
+            if (anchorX < 0 || anchorY < 0) {
+                anchorX = availRight - w / 2;
+                anchorY = availTop;
+            }
+
+            const int x = qBound(availLeft, anchorX - w / 2, qMax(availLeft, availRight - w));
+            const int y = (anchorY < my + mh / 2) ? availTop : qMax(availTop, availBottom - h);
+
+            const auto target = QStringLiteral("address:%1").arg(addr);
+            // Hyprland 0.56+ uses Lua dispatchers via `hyprctl eval`.
+            const auto lua = QStringLiteral(
+                "hl.dispatch(hl.dsp.window.float(\"%1\", true)); "
+                "hl.dispatch(hl.dsp.window.resize({ x = %2, y = %3, exact = true, window = \"%1\" })); "
+                "hl.dispatch(hl.dsp.window.move({ x = %4, y = %5, exact = true, window = \"%1\" })); "
+                "hl.dispatch(hl.dsp.window.bring_to_top(\"%1\"))")
+                .arg(target).arg(w).arg(h).arg(x).arg(y);
+            runHyprctlAsync(this, {QStringLiteral("eval"), lua},
+                            [this, seq, isFloating, target, w, h, x, y](bool evalOk, const QByteArray &evalOut, int evalCode) {
+                if (m_positionSeq != seq || (evalOk && evalCode == 0 && !evalOut.startsWith("error:")))
+                    return;
+                // Fallback for older Hyprland (< 0.56) string dispatchers.
+                QStringList batch;
+                if (!isFloating)
+                    batch << QStringLiteral("dispatch setfloating %1").arg(target);
+                batch << QStringLiteral("dispatch resizewindowpixel exact %1 %2,%3").arg(w).arg(h).arg(target);
+                batch << QStringLiteral("dispatch movewindowpixel exact %1 %2,%3").arg(x).arg(y).arg(target);
+                batch << QStringLiteral("dispatch focuswindow %1").arg(target);
+                runHyprctlAsync(this, {QStringLiteral("--batch"), batch.join(QStringLiteral("; "))});
+            });
+        });
+    });
 }
 
 void TrayController::toggleWindow()
 {
     if (!m_window)
         return;
-    if (m_window->isVisible())
-        m_window->hide();
-    else
+    if (!m_window->isVisible()) {
         showWindow();
+        return;
+    }
+    const bool isHyprland = !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
+    if (!isHyprland) {
+        ++m_positionSeq;
+        m_window->hide();
+        return;
+    }
+    const int seq = ++m_positionSeq;
+    runHyprctlAsync(this, {QStringLiteral("-j"), QStringLiteral("activeworkspace")},
+                    [this, seq](bool wsOk, const QByteArray &wsOut, int) {
+        if (m_positionSeq != seq || !m_window || !m_window->isVisible())
+            return;
+        if (!wsOk) {
+            m_window->hide();
+            return;
+        }
+        const int activeWs = QJsonDocument::fromJson(wsOut).object().value("id").toInt(-1);
+        if (activeWs < 0) {
+            m_window->hide();
+            return;
+        }
+        runHyprctlAsync(this, {QStringLiteral("-j"), QStringLiteral("clients")},
+                        [this, seq, activeWs](bool clOk, const QByteArray &clOut, int) {
+            if (m_positionSeq != seq || !m_window || !m_window->isVisible())
+                return;
+            bool onOtherWorkspace = false;
+            if (clOk) {
+                const qint64 myPid = QCoreApplication::applicationPid();
+                for (const auto &val : QJsonDocument::fromJson(clOut).array()) {
+                    const auto obj = val.toObject();
+                    if (obj.value("pid").toVariant().toLongLong() == myPid) {
+                        const int clientWs = obj.value("workspace").toObject().value("id").toInt(activeWs);
+                        onOtherWorkspace = (clientWs != activeWs);
+                        break;
+                    }
+                }
+            }
+            if (onOtherWorkspace) {
+                m_window->hide();
+                showWindow();
+            } else {
+                m_window->hide();
+            }
+        });
+    });
 }
 
 void TrayController::onActivated(QSystemTrayIcon::ActivationReason reason)

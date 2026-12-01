@@ -1,5 +1,6 @@
 #pragma once
 
+#include <QAbstractListModel>
 #include <QByteArray>
 #include <QJsonObject>
 #include <QList>
@@ -14,6 +15,25 @@
 
 class QProcess;
 
+class ActivityModel : public QAbstractListModel
+{
+    Q_OBJECT
+
+public:
+    enum Role { DataRole = Qt::UserRole + 1 };
+
+    explicit ActivityModel(QObject *parent = nullptr);
+
+    int rowCount(const QModelIndex &parent = QModelIndex()) const override;
+    QVariant data(const QModelIndex &index, int role = Qt::DisplayRole) const override;
+    QHash<int, QByteArray> roleNames() const override;
+
+    void setRows(QVariantList rows);
+
+private:
+    QVariantList m_rows;
+};
+
 class Backend : public QObject
 {
     Q_OBJECT
@@ -25,7 +45,7 @@ class Backend : public QObject
     Q_PROPERTY(int progressDone READ progressDone NOTIFY changed)
     Q_PROPERTY(int progressTotal READ progressTotal NOTIFY changed)
     Q_PROPERTY(QString log READ log NOTIFY changed)
-    Q_PROPERTY(QVariantList activityRows READ activityRows NOTIFY activityChanged)
+    Q_PROPERTY(QAbstractItemModel *activityModel READ activityModel CONSTANT)
     Q_PROPERTY(QString connectionStatus READ connectionStatus NOTIFY changed)
     Q_PROPERTY(bool checkingConnection READ checkingConnection NOTIFY changed)
     Q_PROPERTY(bool connected READ connected NOTIFY changed)
@@ -48,7 +68,7 @@ public:
     int progressDone() const { return m_progressDone; }
     int progressTotal() const { return m_progressTotal; }
     QString log() const { return m_log; }
-    QVariantList activityRows() const { return m_activityRows; }
+    QAbstractItemModel *activityModel() { return &m_activityModel; }
     QString connectionStatus() const { return m_connectionStatus; }
     bool checkingConnection() const { return m_checkingConnection; }
     bool connected() const { return m_connected; }
@@ -68,7 +88,7 @@ public:
     Q_INVOKABLE void login();
     Q_INVOKABLE void cancelLogin();
     Q_INVOKABLE void checkConnection();
-    Q_INVOKABLE void preview();
+    Q_INVOKABLE bool preview();
     Q_INVOKABLE void start();
     Q_INVOKABLE void stop();
     Q_INVOKABLE void refresh();
@@ -79,7 +99,6 @@ public:
 
 signals:
     void changed();
-    void activityChanged();
 
 private slots:
     void folderResponse(uint response, const QVariantMap &results);
@@ -114,7 +133,7 @@ private:
     int m_progressDone = 0;
     int m_progressTotal = 0;
     QString m_log;
-    QVariantList m_activityRows;
+    ActivityModel m_activityModel;
     QString m_journalCursor;
     QList<QVariantMap> m_journalEvents;
     QJsonObject m_lastMatchedStatus;

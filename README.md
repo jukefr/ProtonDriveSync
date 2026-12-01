@@ -14,21 +14,21 @@ Download the latest release from [GitHub Releases](https://github.com/jukefr/Pro
 
 - Arch Linux:
   ```sh
-  sudo pacman -U protondrivesync-0.4.0-1-x86_64.pkg.tar.zst
+  sudo pacman -U protondrivesync-0.4.1-1-x86_64.pkg.tar.zst
   ```
 - Debian / Ubuntu:
   ```sh
-  sudo apt install ./protondrivesync_0.4.0_amd64.deb
+  sudo apt install ./protondrivesync_0.4.1_amd64.deb
   ```
 - AppImage (bundles Qt 6 libraries and QML modules; requires `python3`, `systemd`, `libsecret`, `xdg-desktop-portal`, and `xdg-utils` on the host; keep the AppImage at a stable path because Start sync registers `~/.config/systemd/user/protondrivesync.service` pointing to it):
   ```sh
-  chmod +x ProtonDriveSync-0.4.0-x86_64.AppImage
-  ./ProtonDriveSync-0.4.0-x86_64.AppImage
+  chmod +x ProtonDriveSync-0.4.1-x86_64.AppImage
+  ./ProtonDriveSync-0.4.1-x86_64.AppImage
   ```
 - Generic Linux tarball:
   ```sh
-  tar -xzf protondrivesync-0.4.0-linux-x86_64.tar.gz
-  cd protondrivesync-0.4.0-linux-x86_64
+  tar -xzf protondrivesync-0.4.1-linux-x86_64.tar.gz
+  cd protondrivesync-0.4.1-linux-x86_64
   sudo ./install.sh
   ```
 
@@ -80,7 +80,7 @@ Sync file deletions both ways is on by default for new folder pairs. With sync p
 
 With sync paused, edit the Ignore patterns box in Config (one pattern per line), then run Preview before starting. Default exclusions for development caches (`.git`, `node_modules`, `.venv`, `__pycache__`, `.cache`), common credential files (`.env`, `*.pem`, `*.key`, `*.kdbx`, `id_ed25519`), and browser or office temporary files (`*.crdownload`, `*.part`, `*.tmp`, `~$*`, `.~*`) are pre-filled so you can edit, remove, or restore them with Reset defaults. Internal staging paths (`.proton-sync-*`) always stay excluded.
 
-Patterns are case-sensitive shell globs matched against individual file and folder names anywhere in the pair, on both sides (for example `*.log` or `build`). They are not full path patterns or `.gitignore` rules. Ignoring a path does not delete either copy. If you later re-include a previously synced file whose copies no longer match, the app holds it for review instead of overwriting or deleting it.
+Patterns are case-sensitive shell globs matched against individual file and folder names anywhere in the pair, on both sides (for example `*.log` or `build`). They are not full path patterns or `.gitignore` rules. Ignoring a path does not delete either copy. If you later re-include a previously synced file that disappeared on one side while ignored, the app holds the surviving copy for review instead of deleting it; if both copies exist and differ, the desktop app keeps both via a conflict copy instead of overwriting either version.
 
 The default exclusions are not a complete secret scanner. Keep your desktop keyring unlocked while syncing, and check `journalctl --user -u protondrivesync.service` if something looks stuck. Run the offline test suite with `./bin/test`.
 
