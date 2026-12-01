@@ -95,6 +95,7 @@ public:
     Q_INVOKABLE void openDrive(const QString &uid);
     Q_INVOKABLE void openDriveWeb();
     Q_INVOKABLE void openLocalFolder();
+    Q_INVOKABLE void openSupport();
     Q_INVOKABLE void resetIgnorePatterns();
 
 signals:

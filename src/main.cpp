@@ -14,7 +14,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setApplicationName("ProtonDriveSync");
     app.setApplicationDisplayName("ProtonDriveSync");
-    app.setApplicationVersion("0.4.1");
+    app.setApplicationVersion("0.4.2");
     app.setDesktopFileName("protondrivesync");
     app.setWindowIcon(QIcon::fromTheme("protondrivesync"));
 

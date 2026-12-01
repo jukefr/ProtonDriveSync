@@ -1315,6 +1315,14 @@ void Backend::openLocalFolder()
     }
 }
 
+void Backend::openSupport()
+{
+    if (!openExternalUrl(QUrl(QStringLiteral("https://ko-fi.com/cmoswipe")))) {
+        m_status = tr("Could not open the support page in your browser.");
+        emit changed();
+    }
+}
+
 void Backend::finish(const QString &status)
 {
     m_status = status;

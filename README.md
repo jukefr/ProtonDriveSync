@@ -14,21 +14,21 @@ Download the latest release from [GitHub Releases](https://github.com/jukefr/Pro
 
 - Arch Linux:
   ```sh
-  sudo pacman -U protondrivesync-0.4.1-1-x86_64.pkg.tar.zst
+  sudo pacman -U protondrivesync-0.4.2-1-x86_64.pkg.tar.zst
   ```
 - Debian / Ubuntu:
   ```sh
-  sudo apt install ./protondrivesync_0.4.1_amd64.deb
+  sudo apt install ./protondrivesync_0.4.2_amd64.deb
   ```
 - AppImage (bundles Qt 6 libraries and QML modules; requires `python3`, `systemd`, `libsecret`, `xdg-desktop-portal`, and `xdg-utils` on the host; keep the AppImage at a stable path because Start sync registers `~/.config/systemd/user/protondrivesync.service` pointing to it):
   ```sh
-  chmod +x ProtonDriveSync-0.4.1-x86_64.AppImage
-  ./ProtonDriveSync-0.4.1-x86_64.AppImage
+  chmod +x ProtonDriveSync-0.4.2-x86_64.AppImage
+  ./ProtonDriveSync-0.4.2-x86_64.AppImage
   ```
 - Generic Linux tarball:
   ```sh
-  tar -xzf protondrivesync-0.4.1-linux-x86_64.tar.gz
-  cd protondrivesync-0.4.1-linux-x86_64
+  tar -xzf protondrivesync-0.4.2-linux-x86_64.tar.gz
+  cd protondrivesync-0.4.2-linux-x86_64
   sudo ./install.sh
   ```
 
@@ -89,6 +89,10 @@ The default exclusions are not a complete secret scanner. Keep your desktop keyr
 See [the macOS sync review](docs/macos-sync-review.md) for how the official Proton Drive macOS client handles event cursors and recovery, and what carries over to Linux.
 
 [DonnieDice's ProtonDrive Linux](https://github.com/DonnieDice/protondrive-linux/blob/main/docs/sync/live-sync-module.md) uses a similar watcher-plus-scan pattern with SQLite metadata. ProtonDriveSync tracks SHA-1 and Drive revision baselines in a private JSON snapshot instead of a time-based suppression window. No code was taken from that project.
+
+## Support
+
+If you find ProtonDriveSync useful, you can support development on [Ko-fi](https://ko-fi.com/cmoswipe).
 
 ## License
 

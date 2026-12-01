@@ -380,6 +380,27 @@ Basic.ApplicationWindow {
                     onClicked: backend.stop()
                 }
             }
+
+            Group {
+                RowLayout {
+                    Layout.fillWidth: true
+                    spacing: 10
+                    ColumnLayout {
+                        Layout.fillWidth: true
+                        spacing: 2
+                        Copy { text: qsTr("Support development"); font.weight: Font.DemiBold }
+                        Caption {
+                            Layout.fillWidth: true
+                            text: qsTr("ProtonDriveSync is free and open-source.")
+                        }
+                    }
+                    Action {
+                        text: qsTr("Ko-fi ↗")
+                        quiet: true
+                        onClicked: backend.openSupport()
+                    }
+                }
+            }
             Item { Layout.preferredHeight: 8 }
         }
     }
@@ -758,10 +779,19 @@ Basic.ApplicationWindow {
         title: qsTr("About ProtonDriveSync")
         standardButtons: Basic.Dialog.Close
         background: Rectangle { radius: 10; color: window.panel; border.color: window.line }
-        contentItem: Caption {
-            text: tray.available
-                  ? qsTr("Preview shows what will change before you start. Background sync continues after you close the window; closing hides the window to the taskbar tray icon.\n\nClick the tray icon to reopen, or press Ctrl+Q to quit the tray app.")
-                  : qsTr("Preview shows what will change before you start. Background sync continues after you close the window. To pause it, use Pause sync.\n\nTab moves between controls. Press ? for help or Ctrl+Q to close the window.")
+        contentItem: ColumnLayout {
+            spacing: 12
+            Caption {
+                Layout.fillWidth: true
+                text: tray.available
+                      ? qsTr("Preview shows what will change before you start. Background sync continues after you close the window; closing hides the window to the taskbar tray icon.\n\nClick the tray icon to reopen, or press Ctrl+Q to quit the tray app.")
+                      : qsTr("Preview shows what will change before you start. Background sync continues after you close the window. To pause it, use Pause sync.\n\nTab moves between controls. Press ? for help or Ctrl+Q to close the window.")
+            }
+            Action {
+                text: qsTr("Support on Ko-fi ↗")
+                quiet: true
+                onClicked: backend.openSupport()
+            }
         }
     }
 }
