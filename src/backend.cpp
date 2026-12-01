@@ -16,6 +16,7 @@
 #include <QJsonObject>
 #include <QLocale>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QRegularExpression>
 #include <QSaveFile>
 #include <QSet>
@@ -119,6 +120,43 @@ QString enginePath()
     return qEnvironmentVariable("PROTONDRIVESYNC_ENGINE", "/usr/share/protondrivesync/proton_folder_sync.py");
 }
 
+QProcessEnvironment hostEnvironment()
+{
+    auto env = QProcessEnvironment::systemEnvironment();
+    if (!env.contains(QStringLiteral("PROTONDRIVESYNC_APPIMAGE_ENV")))
+        return env;
+    const auto restore = [&env](const QString &name, const QString &saved) {
+        if (env.contains(saved) && !env.value(saved).isEmpty())
+            env.insert(name, env.value(saved));
+        else
+            env.remove(name);
+    };
+    restore(QStringLiteral("LD_LIBRARY_PATH"), QStringLiteral("PROTONDRIVESYNC_ORIG_LD_LIBRARY_PATH"));
+    restore(QStringLiteral("QT_PLUGIN_PATH"), QStringLiteral("PROTONDRIVESYNC_ORIG_QT_PLUGIN_PATH"));
+    restore(QStringLiteral("QML2_IMPORT_PATH"), QStringLiteral("PROTONDRIVESYNC_ORIG_QML2_IMPORT_PATH"));
+    restore(QStringLiteral("QML_IMPORT_PATH"), QStringLiteral("PROTONDRIVESYNC_ORIG_QML_IMPORT_PATH"));
+    return env;
+}
+
+bool openExternalUrl(const QUrl &url)
+{
+    if (!qEnvironmentVariableIsSet("PROTONDRIVESYNC_APPIMAGE_ENV"))
+        return QDesktopServices::openUrl(url);
+    QProcess proc;
+    proc.setProcessEnvironment(hostEnvironment());
+    proc.setProgram(QStringLiteral("xdg-open"));
+    proc.setArguments({url.toString()});
+    return proc.startDetached();
+}
+
+QString escapeSystemdExecArg(QString value)
+{
+    value.replace('\\', QStringLiteral("\\\\"));
+    value.replace('"', QStringLiteral("\\\""));
+    value.replace('%', QStringLiteral("%%"));
+    return QStringLiteral("\"%1\"").arg(value);
+}
+
 struct Output {
     QByteArray bytes;
     bool truncated = false;
@@ -171,10 +209,11 @@ struct CommandResult {
     }
 };
 
-void runCommand(QObject *owner, const QString &program, const QStringList &arguments,
-                std::function<void(const CommandResult &)> done, bool discardOutput = false)
+QProcess *runCommand(QObject *owner, const QString &program, const QStringList &arguments,
+                     std::function<void(const CommandResult &)> done, bool discardOutput = false)
 {
     auto *process = new QProcess(owner);
+    process->setProcessEnvironment(hostEnvironment());
     auto result = std::make_shared<CommandResult>();
     // Preview contains a complete plan, so do not discard rows from it.
     if (program == QStringLiteral("/usr/bin/python3") && arguments.contains(QStringLiteral("preview")))
@@ -223,6 +262,24 @@ void runCommand(QObject *owner, const QString &program, const QStringList &argum
         });
     }
     process->start(program, arguments);
+    return process;
+}
+
+QString extractJournalCursor(QString &text)
+{
+    static const QString prefix = QStringLiteral("-- cursor: ");
+    const auto trimmed = text.trimmed();
+    if (trimmed.isEmpty()) {
+        text.clear();
+        return {};
+    }
+    const auto lastNewline = trimmed.lastIndexOf('\n');
+    const auto lastLine = lastNewline >= 0 ? trimmed.mid(lastNewline + 1) : trimmed;
+    if (!lastLine.startsWith(prefix))
+        return {};
+    const auto cursor = lastLine.mid(prefix.size()).trimmed();
+    text = lastNewline >= 0 ? trimmed.left(lastNewline) : QString();
+    return cursor;
 }
 }
 
@@ -258,6 +315,37 @@ QString Backend::remote() const
     return m_remote.startsWith(drivePrefix) ? m_remote.mid(drivePrefix.size()) : m_remote;
 }
 
+bool Backend::matchesSavedPair() const
+{
+    return m_hasSavedPair && m_folder == m_savedFolder && m_remote == m_savedRemote
+        && m_propagateDeletions == m_savedPropagateDeletions
+        && m_ignorePatterns == m_savedIgnorePatterns;
+}
+
+void Backend::recordSavedPair()
+{
+    m_savedFolder = m_folder;
+    m_savedRemote = m_remote;
+    m_savedPropagateDeletions = m_propagateDeletions;
+    m_savedIgnorePatterns = m_ignorePatterns;
+    m_hasSavedPair = true;
+}
+
+bool Backend::canStart() const
+{
+    return m_approved || matchesSavedPair();
+}
+
+void Backend::setWindowVisible(bool visible)
+{
+    if (m_windowVisible == visible)
+        return;
+    m_windowVisible = visible;
+    updateRefreshInterval();
+    if (visible && m_active && !m_busy && !m_refreshing)
+        refresh(false);
+}
+
 void Backend::setRemote(const QString &remote)
 {
     const auto fullPath = remote.isEmpty() || remote.startsWith(drivePrefix) ? remote : drivePrefix + remote;
@@ -265,9 +353,10 @@ void Backend::setRemote(const QString &remote)
         return;
     m_remote = fullPath;
     m_readHistory = m_showingPreview = false;
+    resetJournalState();
     setActivity({});
     m_approved = false;
-    m_status = tr("Preview the sync before starting.");
+    m_status = matchesSavedPair() ? tr("Sync is paused.") : tr("Preview the sync before starting.");
     emit changed();
 }
 
@@ -358,9 +447,10 @@ void Backend::folderResponse(uint response, const QVariantMap &results)
         m_remote = drivePrefix + QFileInfo(folder).fileName();
     m_folder = folder;
     m_readHistory = m_showingPreview = false;
+    resetJournalState();
     setActivity({});
     m_approved = false;
-    finish(tr("Preview the sync before starting."));
+    finish(matchesSavedPair() ? tr("Sync is paused.") : tr("Preview the sync before starting."));
 }
 
 void Backend::login()
@@ -369,16 +459,41 @@ void Backend::login()
         return;
     m_busy = true;
     m_approved = false;
+    m_loginCancelled = false;
     m_status = tr("Signing in through your browser…");
     m_connectionStatus = tr("Waiting for browser sign-in…");
     m_connected = false;
-    emit changed();
-    runCommand(this, "/usr/bin/python3", {enginePath(), "login"},
-               [this](const CommandResult &result) {
-        finish(result.ok() ? tr("Sign-in complete. Preview the sync before starting.")
-                           : tr("Sign-in failed: %1").arg(result.details()));
+    m_loginProcess = runCommand(this, "/usr/bin/python3", {enginePath(), "login"},
+                                [this](const CommandResult &result) {
+        const bool cancelled = m_loginCancelled;
+        m_loginCancelled = false;
+        m_loginProcess = nullptr;
+        if (cancelled) {
+            m_connectionStatus = tr("Sign-in cancelled.");
+            finish(tr("Sign-in cancelled."));
+        } else {
+            finish(result.ok() ? tr("Sign-in complete. Preview the sync before starting.")
+                               : tr("Sign-in failed: %1").arg(result.details()));
+        }
         checkConnection();
     }, true); // Authentication output can contain a sign-in URL, even on failure.
+    emit changed();
+}
+
+void Backend::cancelLogin()
+{
+    if (!m_loginProcess)
+        return;
+    m_loginCancelled = true;
+    m_status = tr("Cancelling sign-in…");
+    m_connectionStatus = tr("Cancelling sign-in…");
+    emit changed();
+    QPointer<QProcess> proc = m_loginProcess;
+    proc->terminate();
+    QTimer::singleShot(2000, this, [proc] {
+        if (proc && proc->state() != QProcess::NotRunning)
+            proc->kill();
+    });
 }
 
 void Backend::checkConnection()
@@ -391,9 +506,17 @@ void Backend::checkConnection()
     runCommand(this, "/usr/bin/python3", {enginePath(), "auth-check"},
                [this](const CommandResult &result) {
         m_checkingConnection = false;
-        m_connected = result.ok();
-        m_connectionStatus = m_connected ? tr("Signed in to Proton Drive")
-                                         : tr("Could not verify sign-in. Sign in or check again.");
+        if (result.error.isEmpty() && result.exitCode == 75) {
+            if (m_active && (m_syncState == "current" || m_syncState == "syncing" || m_syncState == "held"))
+                m_connected = true;
+            m_connectionStatus = m_connected
+                ? tr("Signed in to Proton Drive")
+                : tr("Another Proton Drive operation is running. Check again shortly.");
+        } else {
+            m_connected = result.ok();
+            m_connectionStatus = m_connected ? tr("Signed in to Proton Drive")
+                                             : tr("Could not verify sign-in. Sign in or check again.");
+        }
         emit changed();
     }, true);
 }
@@ -404,7 +527,7 @@ void Backend::setPropagateDeletions(bool enabled)
         return;
     m_propagateDeletions = enabled;
     m_approved = false;
-    m_status = tr("Preview the sync before starting.");
+    m_status = matchesSavedPair() ? tr("Sync is paused.") : tr("Preview the sync before starting.");
     emit changed();
 }
 
@@ -415,8 +538,9 @@ void Backend::setIgnorePatterns(const QString &patterns)
     m_ignorePatterns = patterns;
     m_approved = false;
     m_showingPreview = false;
+    resetJournalState();
     setActivity({});
-    m_status = tr("Preview the sync before starting.");
+    m_status = matchesSavedPair() ? tr("Sync is paused.") : tr("Preview the sync before starting.");
     emit changed();
 }
 
@@ -457,6 +581,7 @@ void Backend::preview()
     m_busy = true;
     m_status = tr("Previewing sync…");
     m_showingPreview = true;
+    resetJournalState();
     setActivity({});
     emit changed();
     QStringList args{enginePath(), "preview", m_folder, "--remote", m_remote,
@@ -526,7 +651,13 @@ void Backend::loadPair()
     m_remote = pair.value("remote").toString();
     m_propagateDeletions = pair.contains("propagateDeletions") ? pair.value("propagateDeletions").toBool() : true;
     m_readHistory = true;
-    m_status = tr("Preview the sync before starting.");
+    if (pair.value("replaceDefaultIgnores").toBool() && pair.value("resolveConflicts").toBool()) {
+        recordSavedPair();
+        m_status = tr("Sync is paused.");
+    } else {
+        m_hasSavedPair = false;
+        m_status = tr("Preview the sync before starting.");
+    }
 }
 
 QString Backend::savePair() const
@@ -555,12 +686,71 @@ QString Backend::savePair() const
     return {};
 }
 
+QString Backend::ensureAppImageService(bool *installed) const
+{
+    if (installed)
+        *installed = false;
+    const auto appImage = qEnvironmentVariable("APPIMAGE");
+    const auto config = QStandardPaths::writableLocation(QStandardPaths::ConfigLocation);
+    const auto userUnit = config.isEmpty() ? QString() : config + "/systemd/user/" + service;
+    if (appImage.isEmpty()) {
+        if (qEnvironmentVariableIsSet("PROTONDRIVESYNC_APPIMAGE_ENV")
+            && !QFileInfo::exists(QStringLiteral("/usr/lib/systemd/user/") + service)
+            && (userUnit.isEmpty() || !QFileInfo::exists(userUnit))) {
+            return tr("Run the AppImage directly so the background sync service can be registered.");
+        }
+        return {};
+    }
+    if (!QFileInfo(appImage).isFile())
+        return tr("Cannot register the background sync service: AppImage path is unavailable.");
+    if (userUnit.isEmpty())
+        return tr("Cannot locate the systemd user configuration directory.");
+    const auto directory = QFileInfo(userUnit).absolutePath();
+    if (!QDir().mkpath(directory))
+        return tr("Cannot create the systemd user unit directory: %1").arg(directory);
+
+    const auto unitContent = QStringLiteral(
+        "[Unit]\n"
+        "Description=ProtonDriveSync two-way folder sync\n"
+        "After=graphical-session.target\n"
+        "\n"
+        "[Service]\n"
+        "Type=exec\n"
+        "Environment=PATH=/usr/local/bin:/usr/bin:/bin\n"
+        "ExecStart=%1 --engine watch --pair-file %E/protondrivesync/pair.json\n"
+        "Restart=on-failure\n"
+        "RestartSec=30s\n"
+        "UMask=0077\n"
+        "\n"
+        "[Install]\n"
+        "WantedBy=default.target\n").arg(escapeSystemdExecArg(appImage)).toUtf8();
+
+    QSaveFile file(userUnit);
+    file.setDirectWriteFallback(false);
+    if (!file.open(QIODevice::WriteOnly)
+        || !file.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner)
+        || file.write(unitContent) != unitContent.size() || !file.commit()) {
+        return tr("Cannot write the background sync service file: %1").arg(file.errorString());
+    }
+    if (installed)
+        *installed = true;
+    return {};
+}
+
 void Backend::start()
 {
     if (m_busy || m_active)
         return;
-    if (!m_approved) {
+    if (!canStart()) {
         finish(tr("Preview the current folder pair before starting sync."));
+        return;
+    }
+    if (const auto error = patternError(m_ignorePatterns); !error.isEmpty()) {
+        finish(error);
+        return;
+    }
+    if (m_folder.isEmpty() || !QFileInfo(m_folder).isDir() || remote().trimmed().isEmpty()) {
+        finish(tr("Choose an existing local folder and a Drive folder before starting sync."));
         return;
     }
     m_busy = true;
@@ -572,11 +762,33 @@ void Backend::start()
             finish(error);
         } else if (m_active) {
             finish(tr("Sync is already active. Stop it before changing the folder pair."));
-        } else if (const auto saveError = savePair(); !saveError.isEmpty()) {
-            finish(saveError);
         } else {
+            const auto path = pairPath();
+            if (!matchesSavedPair() || path.isEmpty() || !QFileInfo::exists(path)) {
+                if (const auto saveError = savePair(); !saveError.isEmpty()) {
+                    finish(saveError);
+                    return;
+                }
+                recordSavedPair();
+            }
+            bool installedUnit = false;
+            if (const auto unitError = ensureAppImageService(&installedUnit); !unitError.isEmpty()) {
+                finish(unitError);
+                return;
+            }
             m_readHistory = true;
-            changeService(true);
+            if (installedUnit) {
+                runCommand(this, "systemctl", {"--user", "daemon-reload"},
+                           [this](const CommandResult &reloadResult) {
+                    if (!reloadResult.ok()) {
+                        finish(tr("Cannot reload systemd user services: %1").arg(reloadResult.diagnostic()));
+                        return;
+                    }
+                    changeService(true);
+                });
+            } else {
+                changeService(true);
+            }
         }
     });
 }
@@ -607,7 +819,7 @@ void Backend::changeService(bool enable)
                               : tr("The sync service is still active."));
             } else if (m_active) {
                 m_status = tr("Sync is active.");
-                readJournal();
+                readJournal(false, true);
             } else {
                 finish(tr("Sync is stopped."));
             }
@@ -617,13 +829,26 @@ void Backend::changeService(bool enable)
 
 void Backend::checkService(std::function<void(const QString &error)> done)
 {
-    runCommand(this, "systemctl", {"--user", "show", "--property=ActiveState", "--value", service},
+    runCommand(this, "systemctl",
+               {"--user", "show", "--property=ActiveState", "--property=SubState",
+                "--property=InvocationID", service},
                [this, done = std::move(done)](const CommandResult &result) {
         if (!result.ok()) {
             done(tr("Cannot check the sync service: %1").arg(result.diagnostic()));
             return;
         }
-        const auto state = result.out.bytes.trimmed();
+        QByteArray state;
+        QByteArray subState;
+        QByteArray invocationId;
+        for (const auto &rawLine : result.out.bytes.split('\n')) {
+            const auto line = rawLine.trimmed();
+            if (line.startsWith("ActiveState="))
+                state = line.mid(12);
+            else if (line.startsWith("SubState="))
+                subState = line.mid(9);
+            else if (line.startsWith("InvocationID="))
+                invocationId = line.mid(13);
+        }
         const bool stopped = state == "inactive" || state == "failed";
         const bool running = state == "active" || state == "activating" || state == "reloading"
                           || state == "deactivating" || state == "refreshing" || state == "maintenance";
@@ -631,22 +856,46 @@ void Backend::checkService(std::function<void(const QString &error)> done)
             done(tr("Cannot determine whether the sync service is active."));
             return;
         }
+        const bool prevActive = m_active;
+        const auto prevSyncState = m_syncState;
+        const auto prevInvocationId = m_invocationId;
+        const int prevDone = m_progressDone;
+        const int prevTotal = m_progressTotal;
         m_serviceState = state;
+        m_serviceSubState = subState;
+        m_invocationId = QString::fromUtf8(invocationId);
+        const bool invocationChanged = m_invocationId != prevInvocationId;
+        if (invocationChanged) {
+            m_hasMatchedStatus = false;
+            if (!prevInvocationId.isEmpty())
+                m_journalCursor.clear();
+        }
         if (!running) {
             m_syncState = (state == "failed") ? QStringLiteral("error") : QStringLiteral("stopped");
             m_progressDone = 0;
             m_progressTotal = 0;
-        } else if (m_syncState == "stopped" || m_syncState == "error") {
+        } else if (state == "activating" && (subState == "auto-restart" || subState == "auto-restart-queued")) {
+            m_syncState = QStringLiteral("retrying");
+            m_progressDone = 0;
+            m_progressTotal = 0;
+        } else if (state != "active") {
             m_syncState = QStringLiteral("checking");
+            m_progressDone = 0;
+            m_progressTotal = 0;
+        } else if (m_syncState == "stopped" || m_syncState == "error"
+                   || (invocationChanged && !m_invocationId.isEmpty())) {
+            m_syncState = QStringLiteral("checking");
+            m_progressDone = 0;
+            m_progressTotal = 0;
         }
         if (m_active != running) {
             m_active = running;
-            if (m_active) {
+            if (m_active)
                 m_approved = m_showingPreview = false;
-                m_refreshTimer.start();
-            } else {
-                m_refreshTimer.stop();
-            }
+        }
+        updateRefreshInterval();
+        if (m_active != prevActive || m_syncState != prevSyncState
+            || m_progressDone != prevDone || m_progressTotal != prevTotal) {
             emit changed();
         }
         done({});
@@ -678,7 +927,7 @@ void Backend::refresh(bool userInitiated)
         auto complete = [this, background](const QString &status) {
             if (background) {
                 m_refreshing = false;
-                if (!m_busy) {
+                if (!m_busy && m_status != status) {
                     m_status = status;
                     emit changed();
                 }
@@ -689,70 +938,198 @@ void Backend::refresh(bool userInitiated)
         if (!error.isEmpty()) {
             complete(error);
         } else if (!m_active) {
+            QString nextStatus = m_status;
             if (m_serviceState == "failed")
-                m_status = tr("The sync service failed.");
+                nextStatus = tr("The sync service failed.");
             else if (wasActive)
-                m_status = tr("Sync is stopped.");
-            if (m_readHistory && !m_showingPreview)
-                readJournal(background);
-            else
-                complete(m_status);
+                nextStatus = tr("Sync is stopped.");
+            if (m_readHistory && !m_showingPreview) {
+                if (m_status != nextStatus) {
+                    m_status = nextStatus;
+                    if (background)
+                        emit changed();
+                }
+                readJournal(background, !background);
+            } else {
+                complete(nextStatus);
+            }
         } else {
-            m_status = m_serviceState == "active" ? tr("Sync is active.")
-                                                    : tr("The sync service is in transition.");
-            readJournal(background);
+            if (!background || m_serviceState != "active") {
+                QString nextStatus;
+                if (m_serviceState == "active")
+                    nextStatus = tr("Sync is active.");
+                else if (m_serviceSubState == "auto-restart" || m_serviceSubState == "auto-restart-queued")
+                    nextStatus = tr("Sync service failed and will retry. See Details.");
+                else
+                    nextStatus = tr("The sync service is in transition.");
+                if (m_status != nextStatus) {
+                    m_status = nextStatus;
+                    if (background)
+                        emit changed();
+                }
+            }
+            readJournal(background, !background);
         }
     });
 }
 
-void Backend::readJournal(bool background)
+void Backend::readJournal(bool background, bool forceFull)
 {
-    runCommand(this, "journalctl", {"--user", "-u", service, "-n", "10000", "--no-pager", "-o", "cat"},
-               [this, background](const CommandResult &result) {
-        if (background) {
+    const bool incremental = background && !forceFull && !m_showingPreview && !m_journalCursor.isEmpty();
+    QStringList args{QStringLiteral("--user"), QStringLiteral("-u"), service};
+    if (incremental) {
+        args << (QStringLiteral("--after-cursor=") + m_journalCursor);
+    } else {
+        args << QStringLiteral("-n") << QStringLiteral("10000");
+    }
+    args << QStringLiteral("--no-pager") << QStringLiteral("-o") << QStringLiteral("cat")
+         << QStringLiteral("--show-cursor");
+
+    runCommand(this, "journalctl", args,
+               [this, background, incremental](const CommandResult &result) {
+        if (background && m_busy) {
             m_refreshing = false;
-            if (m_busy)
-                return;
+            return;
         }
         if (!result.ok()) {
+            if (incremental) {
+                // Cursor may be invalid after journal rotation; retry with a bounded full read.
+                m_journalCursor.clear();
+                readJournal(background, true);
+                return;
+            }
+            if (background)
+                m_refreshing = false;
             const auto err = tr("Cannot read the sync log: %1").arg(result.diagnostic());
             if (background) {
-                m_status = err;
-                emit changed();
+                if (m_status != err) {
+                    m_status = err;
+                    emit changed();
+                }
             } else {
                 finish(err);
             }
             return;
         }
-        setActivity(result.text());
         if (background)
-            emit changed();
-        else
+            m_refreshing = false;
+
+        QString outText = QString::fromUtf8(result.out.bytes);
+        const auto cursor = extractJournalCursor(outText);
+        if (!cursor.isEmpty())
+            m_journalCursor = cursor;
+        QString text = outText.trimmed();
+        const auto errText = QString::fromUtf8(result.err.bytes).trimmed();
+        if (!errText.isEmpty()) {
+            if (!text.isEmpty())
+                text += '\n';
+            text += errText;
+        }
+        if (result.out.truncated || result.err.truncated)
+            text.prepend(tr("[Earlier output omitted]") + '\n');
+
+        const auto prevStatus = m_status;
+        const auto prevSyncState = m_syncState;
+        const int prevDone = m_progressDone;
+        const int prevTotal = m_progressTotal;
+        const bool prevConnected = m_connected;
+        const auto prevConnStatus = m_connectionStatus;
+        const auto prevLog = m_log;
+
+        if (!incremental || !text.isEmpty()
+            || (m_serviceState == "active" && !m_hasMatchedStatus && !m_hasFallbackStatus)) {
+            applyActivity(text, incremental);
+        }
+        updateRefreshInterval();
+
+        const bool anyChanged = m_status != prevStatus || m_syncState != prevSyncState
+            || m_progressDone != prevDone || m_progressTotal != prevTotal
+            || m_connected != prevConnected || m_connectionStatus != prevConnStatus
+            || m_log != prevLog;
+        if (background) {
+            if (anyChanged)
+                emit changed();
+        } else {
             finish(m_status);
+        }
     });
 }
 
-void Backend::setActivity(const QString &output)
+void Backend::resetJournalState()
 {
+    m_journalCursor.clear();
+    m_journalEvents.clear();
+    m_lastMatchedStatus = {};
+    m_lastFallbackStatus = {};
+    m_hasMatchedStatus = false;
+    m_hasFallbackStatus = false;
+    m_sawAnyInvocation = false;
+}
+
+void Backend::applyActivity(const QString &output, bool incremental)
+{
+    if (!incremental) {
+        m_journalEvents.clear();
+        m_lastMatchedStatus = {};
+        m_lastFallbackStatus = {};
+        m_hasMatchedStatus = false;
+        m_hasFallbackStatus = false;
+        m_sawAnyInvocation = false;
+    }
+
     QStringList details;
-    QList<QVariantMap> events;
-    for (const auto &line : output.split('\n')) {
-        if (!line.startsWith(QLatin1StringView(activityPrefix))) {
-            details.append(line);
-            continue;
-        }
-        const auto event = QJsonDocument::fromJson(line.mid(sizeof(activityPrefix) - 1).toUtf8()).object();
-        if (event.value("remote").toString() != m_remote)
-            continue;
-        if (event.contains("status")) {
-            if (m_serviceState != "active")
+    bool eventsAdded = false;
+    if (!output.isEmpty()) {
+        for (const auto &line : output.split('\n')) {
+            if (!line.startsWith(QLatin1StringView(activityPrefix))) {
+                details.append(line);
                 continue;
-            const auto state = event.value("status").toString();
-            const bool fallback = event.value("periodicFallback").toBool();
+            }
+            const auto event = QJsonDocument::fromJson(line.mid(sizeof(activityPrefix) - 1).toUtf8()).object();
+            if (event.value("remote").toString() != m_remote)
+                continue;
+            if (event.contains("status")) {
+                if (m_serviceState != "active")
+                    continue;
+                const auto eventInvocation = event.value("invocation").toString();
+                if (!eventInvocation.isEmpty())
+                    m_sawAnyInvocation = true;
+                if (!m_invocationId.isEmpty() && eventInvocation == m_invocationId) {
+                    m_lastMatchedStatus = event;
+                    m_hasMatchedStatus = true;
+                } else if (eventInvocation.isEmpty()) {
+                    m_lastFallbackStatus = event;
+                    m_hasFallbackStatus = true;
+                }
+                continue;
+            }
+            const auto path = event.value("path").toString();
+            const auto action = event.value("action").toString();
+            const auto label = activityLabel(action);
+            if (path.isEmpty() || label.isEmpty())
+                continue;
+            const auto stamp = QDateTime::fromString(event.value("time").toString(), Qt::ISODate);
+            const auto uid = event.value("uid").toString();
+            m_journalEvents.append({{"path", path}, {"action", action}, {"label", label},
+                                    {"time", stamp.isValid() ? QLocale().toString(stamp.toLocalTime(), QLocale::ShortFormat) : QString()},
+                                    {"uid", validUid(uid) ? uid : QString()}, {"folder", event.value("folder").toBool()}});
+            eventsAdded = true;
+        }
+    }
+    if (!m_showingPreview && m_journalEvents.size() > 10000)
+        m_journalEvents.remove(0, m_journalEvents.size() - 10000);
+
+    if (m_serviceState == "active" && !m_showingPreview) {
+        const bool useMatched = m_hasMatchedStatus;
+        const bool useFallback = !useMatched && m_hasFallbackStatus && (m_invocationId.isEmpty() || !m_sawAnyInvocation);
+        if (useMatched || useFallback) {
+            const auto &statusEvent = useMatched ? m_lastMatchedStatus : m_lastFallbackStatus;
+            const auto state = statusEvent.value("status").toString();
+            const bool fallback = statusEvent.value("periodicFallback").toBool();
             if (state == "syncing") {
                 m_syncState = QStringLiteral("syncing");
-                m_progressDone = qMax(0, event.value("done").toInt());
-                m_progressTotal = qMax(0, event.value("total").toInt());
+                m_progressDone = qMax(0, statusEvent.value("done").toInt());
+                m_progressTotal = qMax(0, statusEvent.value("total").toInt());
                 if (m_progressTotal > 0) {
                     const int pct = qBound(0, (m_progressDone * 100) / m_progressTotal, 100);
                     m_status = tr("Syncing %1 of %2 files (%3%)").arg(m_progressDone).arg(m_progressTotal).arg(pct);
@@ -780,45 +1157,82 @@ void Backend::setActivity(const QString &output)
                 m_progressTotal = 0;
                 m_status = fallback ? tr("Drive events unavailable. Checking periodically.") : tr("Up to date");
             }
-            continue;
+            if (!m_connected && !m_checkingConnection
+                && (state == "current" || state == "syncing" || state == "held")) {
+                m_connected = true;
+                m_connectionStatus = tr("Signed in to Proton Drive");
+            }
+        } else {
+            m_syncState = QStringLiteral("checking");
+            m_progressDone = 0;
+            m_progressTotal = 0;
+            m_status = tr("Checking for changes…");
         }
-        const auto path = event.value("path").toString();
-        const auto action = event.value("action").toString();
-        const auto label = activityLabel(action);
-        if (path.isEmpty() || label.isEmpty())
-            continue;
-        const auto stamp = QDateTime::fromString(event.value("time").toString(), Qt::ISODate);
-        const auto uid = event.value("uid").toString();
-        events.append({{"path", path}, {"action", action}, {"label", label},
-                       {"time", stamp.isValid() ? QLocale().toString(stamp.toLocalTime(), QLocale::ShortFormat) : QString()},
-                       {"uid", validUid(uid) ? uid : QString()}, {"folder", event.value("folder").toBool()}});
     }
-    m_log = details.join('\n').trimmed();
+
+    if (!incremental) {
+        m_log = details.join('\n').trimmed();
+    } else if (!details.isEmpty()) {
+        const auto chunk = details.join('\n').trimmed();
+        if (!chunk.isEmpty()) {
+            if (!m_log.isEmpty())
+                m_log += '\n';
+            m_log += chunk;
+        }
+    }
     if (m_log.size() > 32 * 1024) {
         m_log = m_log.right(32 * 1024);
         const auto firstNewline = m_log.indexOf('\n');
         if (firstNewline >= 0)
             m_log.remove(0, firstNewline + 1);
-        m_log.prepend(tr("[Earlier details omitted; preview rows are shown in Activity]\n"));
+        m_log.prepend(m_showingPreview
+            ? tr("[Earlier details omitted; preview rows are shown in Activity]\n")
+            : tr("[Earlier log lines omitted]\n"));
     }
-    QVariantList rows;
-    QSet<QPair<QString, QString>> seen;
-    if (m_showingPreview) {
-        for (const auto &event : events)
-            rows.append(event);
-    } else {
-        for (auto it = events.crbegin(); it != events.crend(); ++it) {
-            const auto key = qMakePair(it->value("path").toString(), it->value("action").toString());
-            if (seen.contains(key))
-                continue;
-            seen.insert(key);
-            rows.append(*it);
+
+    if (!incremental || eventsAdded) {
+        QVariantList rows;
+        QSet<QPair<QString, QString>> seen;
+        if (m_showingPreview) {
+            for (const auto &event : m_journalEvents)
+                rows.append(event);
+        } else {
+            for (auto it = m_journalEvents.crbegin(); it != m_journalEvents.crend(); ++it) {
+                const auto key = qMakePair(it->value("path").toString(), it->value("action").toString());
+                if (seen.contains(key))
+                    continue;
+                seen.insert(key);
+                rows.append(*it);
+            }
+        }
+        if (rows != m_activityRows) {
+            m_activityRows = std::move(rows);
+            emit activityChanged();
         }
     }
-    if (rows != m_activityRows) {
-        m_activityRows = std::move(rows);
-        emit activityChanged();
+}
+
+void Backend::setActivity(const QString &output)
+{
+    applyActivity(output, false);
+}
+
+void Backend::updateRefreshInterval()
+{
+    if (!m_active) {
+        if (m_refreshTimer.isActive())
+            m_refreshTimer.stop();
+        return;
     }
+    int interval = 5000;
+    if (m_syncState == QStringLiteral("syncing") || m_syncState == QStringLiteral("checking"))
+        interval = 2000;
+    else if (!m_windowVisible)
+        interval = 15000;
+    if (m_refreshTimer.interval() != interval)
+        m_refreshTimer.setInterval(interval);
+    if (!m_refreshTimer.isActive())
+        m_refreshTimer.start();
 }
 
 void Backend::openDrive(const QString &uid)
@@ -827,7 +1241,7 @@ void Backend::openDrive(const QString &uid)
         return;
     auto url = QUrl(QStringLiteral("https://drive.proton.me"));
     url.setPath('/' + QString(uid).replace('~', '/'));
-    if (!QDesktopServices::openUrl(url)) {
+    if (!openExternalUrl(url)) {
         m_status = tr("Could not open Proton Drive in your browser.");
         emit changed();
     }
@@ -835,7 +1249,7 @@ void Backend::openDrive(const QString &uid)
 
 void Backend::openDriveWeb()
 {
-    if (!QDesktopServices::openUrl(QUrl(QStringLiteral("https://drive.proton.me")))) {
+    if (!openExternalUrl(QUrl(QStringLiteral("https://drive.proton.me")))) {
         m_status = tr("Could not open Proton Drive in your browser.");
         emit changed();
     }
@@ -845,7 +1259,7 @@ void Backend::openLocalFolder()
 {
     if (m_folder.isEmpty() || !QFileInfo(m_folder).isDir())
         return;
-    if (!QDesktopServices::openUrl(QUrl::fromLocalFile(m_folder))) {
+    if (!openExternalUrl(QUrl::fromLocalFile(m_folder))) {
         m_status = tr("Could not open the local folder.");
         emit changed();
     }

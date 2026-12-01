@@ -1,11 +1,14 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-VERSION=${1:-0.3.0}
+VERSION=${1:-0.4.0}
 OUT="$ROOT/dist/protondrivesync-${VERSION}-linux-x86_64.tar.gz"
 
 "$ROOT/bin/build"
 mkdir -p "$ROOT/dist"
+
+QT_VERSION=$(qmake6 -query QT_VERSION)
+QT_MIN=$(printf '%s' "$QT_VERSION" | awk -F. '{print $1 "." $2}')
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
@@ -24,23 +27,28 @@ install -Dm644 "$ROOT/LICENSE" "$STAGE/LICENSE"
 install -Dm644 "$ROOT/vendor/proton-drive-sdk/LICENSE.md" "$STAGE/ProtonDriveSDK-MIT"
 install -Dm644 "$ROOT/README.md" "$STAGE/README.md"
 
-cat > "$STAGE/install.sh" <<'EOF'
+cat > "$STAGE/install.sh" <<EOF
 #!/bin/sh
 set -eu
-DIR=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
-if [ "$(id -u)" -ne 0 ]; then
+DIR=\$(CDPATH= cd -- "\$(dirname -- "\$0")" && pwd)
+if [ "\$(id -u)" -ne 0 ]; then
     echo "Run as root (for example: sudo ./install.sh)" >&2
     exit 1
 fi
-cp -a "$DIR/usr/." /usr/
-cp -a "$DIR/etc/." /etc/
+cp -a "\$DIR/usr/." /usr/
+cp -a "\$DIR/etc/." /etc/
 if command -v update-desktop-database >/dev/null 2>&1; then
     update-desktop-database /usr/share/applications >/dev/null 2>&1 || true
 fi
 if command -v gtk-update-icon-cache >/dev/null 2>&1; then
     gtk-update-icon-cache -q /usr/share/icons/hicolor >/dev/null 2>&1 || true
 fi
-echo "Installed ProtonDriveSync. Launch it from your app menu or run: protondrivesync"
+if command -v ldd >/dev/null 2>&1; then
+    if ! ldd /usr/bin/protondrivesync >/dev/null 2>&1 || ldd /usr/bin/protondrivesync 2>&1 | grep -q 'not found'; then
+        echo "Warning: /usr/bin/protondrivesync requires Qt >= ${QT_MIN} and matching system Qt 6 libraries. Use the AppImage if this system ships an older Qt 6." >&2
+    fi
+fi
+echo "Installed ProtonDriveSync (built against Qt ${QT_VERSION}). Launch it from your app menu or run: protondrivesync"
 EOF
 chmod 755 "$STAGE/install.sh"
 

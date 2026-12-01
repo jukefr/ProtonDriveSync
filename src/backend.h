@@ -1,13 +1,18 @@
 #pragma once
 
 #include <QByteArray>
+#include <QJsonObject>
+#include <QList>
 #include <QObject>
+#include <QPointer>
 #include <QString>
 #include <QTimer>
 #include <QVariantList>
 #include <QVariantMap>
 
 #include <functional>
+
+class QProcess;
 
 class Backend : public QObject
 {
@@ -24,9 +29,11 @@ class Backend : public QObject
     Q_PROPERTY(QString connectionStatus READ connectionStatus NOTIFY changed)
     Q_PROPERTY(bool checkingConnection READ checkingConnection NOTIFY changed)
     Q_PROPERTY(bool connected READ connected NOTIFY changed)
+    Q_PROPERTY(bool signingIn READ signingIn NOTIFY changed)
     Q_PROPERTY(bool busy READ busy NOTIFY changed)
     Q_PROPERTY(bool active READ active NOTIFY changed)
     Q_PROPERTY(bool approved READ approved NOTIFY changed)
+    Q_PROPERTY(bool canStart READ canStart NOTIFY changed)
     Q_PROPERTY(bool propagateDeletions READ propagateDeletions WRITE setPropagateDeletions NOTIFY changed)
     Q_PROPERTY(QString ignorePatterns READ ignorePatterns WRITE setIgnorePatterns NOTIFY changed)
 
@@ -45,9 +52,12 @@ public:
     QString connectionStatus() const { return m_connectionStatus; }
     bool checkingConnection() const { return m_checkingConnection; }
     bool connected() const { return m_connected; }
+    bool signingIn() const { return !m_loginProcess.isNull(); }
     bool busy() const { return m_busy; }
     bool active() const { return m_active; }
     bool approved() const { return m_approved; }
+    bool canStart() const;
+    void setWindowVisible(bool visible);
     void setRemote(const QString &remote);
     bool propagateDeletions() const { return m_propagateDeletions; }
     void setPropagateDeletions(bool enabled);
@@ -56,6 +66,7 @@ public:
 
     Q_INVOKABLE void chooseFolder();
     Q_INVOKABLE void login();
+    Q_INVOKABLE void cancelLogin();
     Q_INVOKABLE void checkConnection();
     Q_INVOKABLE void preview();
     Q_INVOKABLE void start();
@@ -76,30 +87,53 @@ private slots:
 private:
     void disconnectFolderRequest();
     void loadPair();
+    bool matchesSavedPair() const;
+    void recordSavedPair();
     QString savePair() const;
+    QString ensureAppImageService(bool *installed) const;
     void checkService(std::function<void(const QString &error)> done);
     void changeService(bool enable);
     void refresh(bool userInitiated);
-    void readJournal(bool background = false);
+    void readJournal(bool background = false, bool forceFull = false);
+    void resetJournalState();
+    void applyActivity(const QString &output, bool incremental);
     void setActivity(const QString &output);
+    void updateRefreshInterval();
     void finish(const QString &status);
 
     QString m_folder;
     QString m_remote;
     QString m_ignorePatterns;
+    QString m_savedFolder;
+    QString m_savedRemote;
+    QString m_savedIgnorePatterns;
+    bool m_savedPropagateDeletions = true;
+    bool m_hasSavedPair = false;
     QString m_status;
     QString m_syncState = QStringLiteral("stopped");
     int m_progressDone = 0;
     int m_progressTotal = 0;
     QString m_log;
     QVariantList m_activityRows;
+    QString m_journalCursor;
+    QList<QVariantMap> m_journalEvents;
+    QJsonObject m_lastMatchedStatus;
+    QJsonObject m_lastFallbackStatus;
+    bool m_hasMatchedStatus = false;
+    bool m_hasFallbackStatus = false;
+    bool m_sawAnyInvocation = false;
     bool m_readHistory = false;
     bool m_showingPreview = false;
+    bool m_windowVisible = true;
     QString m_connectionStatus;
     bool m_checkingConnection = false;
     bool m_connected = false;
+    QPointer<QProcess> m_loginProcess;
+    bool m_loginCancelled = false;
     QString m_requestPath;
     QByteArray m_serviceState;
+    QByteArray m_serviceSubState;
+    QString m_invocationId;
     QTimer m_refreshTimer;
     bool m_busy = false;
     bool m_refreshing = false;

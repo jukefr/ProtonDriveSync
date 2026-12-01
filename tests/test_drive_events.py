@@ -2,7 +2,11 @@ import contextlib
 import io
 import json
 from pathlib import Path
+import re
+import select
+import shutil
 import tempfile
+import time
 import unittest
 from unittest.mock import patch
 
@@ -35,6 +39,91 @@ class DriveEventsTests(unittest.TestCase):
                                        limit=181, existing=a),
                          [('poll', 0, a), ('sync', 0, None), ('poll', 60, a), ('sync', 120, None),
                           ('poll', 180, None), ('sync', 180, b)])
+
+    def test_status_payload_includes_systemd_invocation_id_when_present(self):
+        with patch.dict('os.environ', {}, clear=False):
+            import os
+            os.environ.pop('INVOCATION_ID', None)
+            self.assertEqual(engine._status_payload('/my-files/Pair', 'current', periodicFallback=False),
+                             {'remote': '/my-files/Pair', 'status': 'current', 'periodicFallback': False})
+        with patch.dict('os.environ', {'INVOCATION_ID': 'inv-1234'}, clear=False):
+            self.assertEqual(engine._status_payload('/my-files/Pair', 'syncing', done=2, total=5),
+                             {'remote': '/my-files/Pair', 'status': 'syncing', 'done': 2, 'total': 5,
+                              'invocation': 'inv-1234'})
+
+    def test_watcher_exclude_regex_handles_globs_and_character_classes(self):
+        expr = engine._watcher_exclude_regex(Path('/home/user/sync'),
+                                             ('*.tmp', '~$*', '[!a-c]*', '[^x]', 'build', 'a+b.log'),
+                                             replace_defaults=True)
+        compiled = re.compile(expr)
+        # Ancestor components above sync root must never trigger exclusion.
+        self.assertIsNone(compiled.search('/home/user/sync/afile'))
+        self.assertIsNone(compiled.search('/home/user/sync/a'))
+        self.assertIsNotNone(compiled.search('/home/user/sync/notes.tmp'))
+        self.assertIsNotNone(compiled.search('/home/user/sync/~$report.docx'))
+        self.assertIsNotNone(compiled.search('/home/user/sync/build/out.o'))
+        self.assertIsNotNone(compiled.search('/home/user/sync/a+b.log'))
+        self.assertIsNotNone(compiled.search('/home/user/sync/.proton-sync-123/part'))
+        self.assertIsNotNone(compiled.search('/home/user/sync/zfile'))
+        self.assertIsNotNone(compiled.search('/home/user/sync/^'))
+        self.assertIsNotNone(compiled.search('/home/user/sync/x'))
+
+    def test_local_watcher_filters_user_ignores_and_drains_self_writes(self):
+        if shutil.which('inotifywait') is None:
+            self.skipTest('inotifywait not installed')
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp)
+            (folder / 'pre_build').mkdir()
+            patterns = ('*.tmp', 'build', 'pre_build')
+            with engine.local_watcher(folder, True, patterns, replace_defaults=True) as events:
+                self.assertIsNotNone(events)
+                # Give inotifywait a brief moment to establish watches.
+                time.sleep(0.15)
+                # Pre-existing ignored dirs and newly created ignored files/dirs must not wake wait_for_local_change.
+                (folder / 'pre_build' / 'cached.o').write_bytes(b'ignored')
+                (folder / 'scratch.tmp').write_bytes(b'ignored')
+                (folder / 'build').mkdir()
+                (folder / 'build' / 'artifact.o').write_bytes(b'ignored')
+                self.assertFalse(engine.wait_for_local_change(events, 0.25, folder, patterns, replace_defaults=True))
+
+                # Self-writes recorded in local_writes should be drained cleanly without triggering rescan.
+                synced = folder / 'downloaded.txt'
+                synced.write_bytes(b'from drive')
+                st = synced.lstat()
+                self.assertFalse(engine.drain_self_events(events, folder, {
+                    'downloaded.txt': (st.st_mtime_ns, st.st_size),
+                }, patterns, replace_defaults=True))
+
+                # If the file is modified concurrently after local_writes was recorded, drain must return True.
+                synced.write_bytes(b'user edited right away')
+                self.assertTrue(engine.drain_self_events(events, folder, {
+                    'downloaded.txt': (st.st_mtime_ns, st.st_size),
+                }, patterns, replace_defaults=True))
+
+                # Unrecorded external file creation must return True.
+                (folder / 'external.txt').write_bytes(b'new user file')
+                self.assertTrue(engine.drain_self_events(events, folder, {
+                    'downloaded.txt': (st.st_mtime_ns, st.st_size),
+                }, patterns, replace_defaults=True))
+
+    def test_watch_cycle_session_reuses_single_session_when_unmocked(self):
+        entered = 0
+
+        @contextlib.contextmanager
+        def fake_session():
+            nonlocal entered
+            entered += 1
+            yield
+
+        with patch.object(engine, 'proton_session', fake_session):
+            with engine._watch_cycle_session():
+                pass
+        self.assertEqual(entered, 1)
+
+        with patch.object(engine, 'proton_session', fake_session), patch.object(engine, 'poll_drive', lambda _: ({}, False)):
+            with engine._watch_cycle_session():
+                pass
+        self.assertEqual(entered, 1)
 
     def simulate(self, answers, *, limit, existing=None, fail_first_scan=False):
         class Stop(Exception):

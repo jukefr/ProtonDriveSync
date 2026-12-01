@@ -442,3 +442,328 @@ class FolderPairTests(unittest.TestCase):
         self.assertIn("download: 'remote-edited.txt'", report)
         self.assertEqual(self.cloud['local-edited.txt'][0], b'local-v2')
         self.assertEqual(remote_kept.read_bytes(), b'cloud-v2')
+
+    def test_local_file_vs_folder_and_symlink_obstructions_are_held_without_errors(self):
+        # 1) Local empty folder vs Drive file -> conflict held (no download, no create-folder error).
+        (self.root / 'docs').mkdir()
+        self.publish('docs', b'remote-file')
+        # 2) Local broken symlink vs Drive file -> conflict held.
+        (self.root / 'broken-link').symlink_to('missing-target')
+        self.publish('broken-link', b'remote-bytes')
+        # 3) Local regular file vs Drive folder containing a file and a subfolder -> both held, 0 errors.
+        (self.root / 'collide').write_bytes(b'local-file')
+        # 4) Local symlink-to-dir vs Drive folder containing a file -> held, 0 errors.
+        outside = Path(self.temp.name) / 'outside'
+        outside.mkdir()
+        (self.root / 'linked').symlink_to(outside, target_is_directory=True)
+
+        nested_files = {
+            'collide/child.txt': (b'nested-remote', '100'),
+            'linked/child.txt': (b'linked-remote', '101'),
+        }
+
+        def proton(action, *args, **kwargs):
+            if action == 'list' and args[0] == self.remote:
+                rows = self.proton(action, *args, **kwargs)
+                for folder in ('collide', 'linked'):
+                    rows.append({'name': {'ok': True, 'value': folder}, 'type': 'folder',
+                                 'uid': 'd' * 22 + '~' + sha(folder.encode())[:22]})
+                return rows
+            if action == 'list' and args[0] == f'{self.remote}/collide':
+                return [
+                    {'name': {'ok': True, 'value': 'child.txt'}, 'type': 'file',
+                     'uid': 'v' * 22 + '~' + sha(b'collide/child.txt')[:22],
+                     'activeRevision': {'uid': '100', 'claimedDigests': {'sha1': sha(b'nested-remote')}}},
+                    {'name': {'ok': True, 'value': 'sub'}, 'type': 'folder',
+                     'uid': 'd' * 22 + '~' + sha(b'collide/sub')[:22]},
+                ]
+            if action == 'list' and args[0] == f'{self.remote}/collide/sub':
+                return []
+            if action == 'list' and args[0] == f'{self.remote}/linked':
+                return [
+                    {'name': {'ok': True, 'value': 'child.txt'}, 'type': 'file',
+                     'uid': 'v' * 22 + '~' + sha(b'linked/child.txt')[:22],
+                     'activeRevision': {'uid': '101', 'claimedDigests': {'sha1': sha(b'linked-remote')}}},
+                ]
+            if action in ('download', 'create-folder'):
+                self.fail(f'Unexpected {action} for obstructed path: {args}')
+            return self.proton(action, *args, **kwargs)
+
+        with patch.object(engine, 'proton', proton), contextlib.redirect_stdout(io.StringIO()) as preview_out:
+            engine.sync(self.root, self.remote, self.state, preview=True,
+                        propagate_deletions=True, resolve_conflicts=True)
+        preview_events = events(preview_out.getvalue())
+        for path in ('docs', 'broken-link', 'collide', 'collide/child.txt', 'linked/child.txt'):
+            self.assertEqual(preview_events[path]['action'], 'conflict', path)
+
+        with patch.object(engine, 'proton', proton), contextlib.redirect_stdout(io.StringIO()) as apply_out:
+            held = engine.sync(self.root, self.remote, self.state, preview=False,
+                               propagate_deletions=True, resolve_conflicts=True)
+        self.assertEqual(held, 5)
+        self.assertIn('0 errors.', apply_out.getvalue())
+        self.assertTrue((self.root / 'docs').is_dir())
+        self.assertTrue((self.root / 'broken-link').is_symlink())
+        self.assertEqual((self.root / 'collide').read_bytes(), b'local-file')
+        self.assertFalse((outside / 'child.txt').exists())
+
+    def test_remote_move_into_broken_symlink_is_held_without_errors(self):
+        (self.root / 'orig.txt').write_bytes(b'body')
+        self.run_pass()
+        (self.root / 'target.txt').symlink_to('missing')
+        uid = self.uids.pop('orig.txt')
+        data, rev = self.cloud.pop('orig.txt')
+        self.cloud['target.txt'] = (data, rev)
+        self.uids['target.txt'] = uid
+        report = self.run_pass(deletions=True, resolve_conflicts=True)
+        self.assertIn('0 errors.', report)
+        ev = events(report)
+        self.assertEqual(ev['target.txt']['action'], 'conflict')
+        self.assertEqual(ev['orig.txt']['action'], 'held-deletion')
+        self.assertEqual((self.root / 'orig.txt').read_bytes(), b'body')
+        self.assertTrue((self.root / 'target.txt').is_symlink())
+
+    def test_deleting_local_folder_with_remote_doc_or_ignored_file_does_not_fail(self):
+        self.cloud_dirs.update(('doc-folder', 'ignored-folder'))
+        extra_children = {
+            'doc-folder': [{'name': {'ok': True, 'value': 'Budget'}, 'type': 'file',
+                            'mediaType': 'application/vnd.proton.doc'}],
+            'ignored-folder': [{'name': {'ok': True, 'value': '.env'}, 'type': 'file',
+                                'uid': 'v' * 22 + '~' + sha(b'.env')[:22],
+                                'activeRevision': {'uid': '1', 'claimedDigests': {'sha1': sha(b'secret')}}}],
+        }
+
+        def proton(action, *args, **kwargs):
+            if action == 'list' and args[0].startswith(self.remote + '/'):
+                rel_dir = args[0].removeprefix(self.remote + '/')
+                if rel_dir in extra_children:
+                    return extra_children[rel_dir]
+            if action == 'trash-folder':
+                self.fail(f'Must not try to trash non-empty Drive folder: {args}')
+            return self.proton(action, *args, **kwargs)
+
+        with patch.object(engine, 'proton', proton), contextlib.redirect_stdout(io.StringIO()):
+            engine.sync(self.root, self.remote, self.state, preview=False, propagate_deletions=True)
+        self.assertTrue((self.root / 'doc-folder').is_dir())
+        self.assertTrue((self.root / 'ignored-folder').is_dir())
+
+        (self.root / 'doc-folder').rmdir()
+        (self.root / 'ignored-folder').rmdir()
+        with patch.object(engine, 'proton', proton), contextlib.redirect_stdout(io.StringIO()) as out:
+            engine.sync(self.root, self.remote, self.state, preview=False, propagate_deletions=True)
+        self.assertIn('0 errors.', out.getvalue())
+        self.assertIn('doc-folder', self.cloud_dirs)
+        self.assertIn('ignored-folder', self.cloud_dirs)
+        self.assertFalse((self.root / 'doc-folder').exists())
+        self.assertFalse((self.root / 'ignored-folder').exists())
+
+    def test_partial_remote_move_and_edit_download_failure_does_not_create_conflict_copy(self):
+        (self.root / 'old.txt').write_bytes(b'v1')
+        self.run_pass(resolve_conflicts=True)
+        uid = self.uids.pop('old.txt')
+        self.cloud.pop('old.txt')
+        self.publish('new.txt', b'v2-remote', uid=uid)
+
+        def fail_download(action, *args, **kwargs):
+            if action == 'download':
+                raise RuntimeError('transient network error')
+            return self.proton(action, *args, **kwargs)
+
+        with (patch.object(engine, 'proton', fail_download), contextlib.redirect_stdout(io.StringIO()),
+              contextlib.redirect_stderr(io.StringIO()), self.assertRaisesRegex(RuntimeError, 'Some transfers')):
+            engine.sync(self.root, self.remote, self.state, preview=False, resolve_conflicts=True)
+        # Local file moved and baseline persisted at new path before download failed.
+        self.assertFalse((self.root / 'old.txt').exists())
+        self.assertEqual((self.root / 'new.txt').read_bytes(), b'v1')
+
+        # Retry cleanly downloads v2 without creating a spurious conflict copy.
+        report = self.run_pass(resolve_conflicts=True)
+        self.assertIn("download: 'new.txt'", report)
+        self.assertNotIn('conflict-copy', report)
+        self.assertEqual((self.root / 'new.txt').read_bytes(), b'v2-remote')
+        self.assertEqual(list(self.root.glob('*conflict*')), [])
+
+    def test_trashed_nonempty_folder_propagates_child_file_and_folder_deletions(self):
+        tree_files = {
+            'project/notes.txt': (b'note body', '1', 'f' * 22 + '~' + sha(b'project/notes.txt')[:22]),
+            'project/sub/doc.txt': (b'doc body', '1', 'f' * 22 + '~' + sha(b'project/sub/doc.txt')[:22]),
+        }
+        tree_dirs = {
+            'project': 'd' * 22 + '~' + sha(b'project')[:22],
+            'project/sub': 'd' * 22 + '~' + sha(b'project/sub')[:22],
+        }
+        trashed_top = []
+        trashed_hierarchy = {}
+
+        def tree_proton(action, *args, **kwargs):
+            if action == 'info':
+                if args[0] == self.remote:
+                    return {'type': 'folder', 'uid': 'pair'}
+                rel = args[0].removeprefix(self.remote + '/')
+                if rel in tree_files:
+                    data, rev, uid = tree_files[rel]
+                    return {'name': {'ok': True, 'value': rel.rsplit('/', 1)[-1]}, 'type': 'file', 'uid': uid,
+                            'activeRevision': {'uid': rev, 'claimedDigests': {'sha1': sha(data)}}}
+                raise engine.CommandFailed('proton-drive', 'filesystem info', 1, f'Node not found: {rel.rsplit("/", 1)[-1]}')
+            if action == 'list':
+                if args == ('/trash',):
+                    return list(trashed_top)
+                rel_dir = '' if args[0] == self.remote else args[0].removeprefix(self.remote + '/')
+                prefix = f'{rel_dir}/' if rel_dir else ''
+                rows = []
+                for frel, (data, rev, uid) in tree_files.items():
+                    if frel.startswith(prefix) and '/' not in frel[len(prefix):]:
+                        rows.append({'name': {'ok': True, 'value': frel[len(prefix):]}, 'type': 'file', 'uid': uid,
+                                     'activeRevision': {'uid': rev, 'claimedDigests': {'sha1': sha(data)}}})
+                for drel, duid in sorted(tree_dirs.items()):
+                    if drel.startswith(prefix) and '/' not in drel[len(prefix):]:
+                        rows.append({'name': {'ok': True, 'value': drel[len(prefix):]}, 'type': 'folder', 'uid': duid})
+                return rows
+            if action == 'download':
+                path, staged, rev = args
+                rel = path.removeprefix(self.remote + '/')
+                data, expected_rev, _ = tree_files[rel]
+                self.assertEqual(rev, expected_rev)
+                Path(staged).write_bytes(data)
+                return {'failedItems': 0, 'transferredItems': 1}
+            if action == 'is-trashed':
+                uid, kind = args
+                return {'trashed': trashed_hierarchy.get((uid, kind), False)}
+            self.fail(f'Unexpected command: {action} {args}')
+
+        # Initial sync downloads the nested folder and files.
+        with patch.object(engine, 'proton', tree_proton), contextlib.redirect_stdout(io.StringIO()):
+            engine.sync(self.root, self.remote, self.state, preview=False, propagate_deletions=True)
+        self.assertEqual((self.root / 'project' / 'notes.txt').read_bytes(), b'note body')
+        self.assertEqual((self.root / 'project' / 'sub' / 'doc.txt').read_bytes(), b'doc body')
+
+        # Simulate trashing the top-level 'project' folder on Drive web:
+        # /trash only contains 'project', while descendants confirm trashed via is-trashed.
+        trashed_top.append({'name': {'ok': True, 'value': 'project'}, 'type': 'folder', 'uid': tree_dirs['project']})
+        for frel, (_, _, uid) in tree_files.items():
+            trashed_hierarchy[(uid, 'file')] = True
+        for drel, duid in tree_dirs.items():
+            trashed_hierarchy[(duid, 'folder')] = True
+        tree_files.clear()
+        tree_dirs.clear()
+
+        with patch.object(engine, 'proton', tree_proton), contextlib.redirect_stdout(io.StringIO()) as out:
+            held = engine.sync(self.root, self.remote, self.state, preview=False, propagate_deletions=True)
+        self.assertEqual(held, 0)
+        self.assertIn('0 errors.', out.getvalue())
+        self.assertNotIn('held-deletion', out.getvalue())
+        self.assertFalse((self.root / 'project').exists())
+        recovered = sorted(p.relative_to(self.state / 'deleted').as_posix().split('/', 1)[1]
+                           for p in (self.state / 'deleted').rglob('*.txt'))
+        self.assertEqual(recovered, ['project/notes.txt', 'project/sub/doc.txt'])
+
+    def test_file_moved_out_before_folder_trashed_is_held_not_deleted(self):
+        tree_files = {
+            'project/notes.txt': (b'note body', '1', 'f' * 22 + '~' + sha(b'project/notes.txt')[:22]),
+            'project/moved.txt': (b'keep me', '1', 'f' * 22 + '~' + sha(b'project/moved.txt')[:22]),
+        }
+        project_uid = 'd' * 22 + '~' + sha(b'project')[:22]
+        tree_dirs = {'project': project_uid}
+        trashed_top = []
+        trashed_uids = set()
+
+        def tree_proton(action, *args, **kwargs):
+            if action == 'info':
+                if args[0] == self.remote:
+                    return {'type': 'folder', 'uid': 'pair'}
+                rel = args[0].removeprefix(self.remote + '/')
+                if rel in tree_files:
+                    data, rev, uid = tree_files[rel]
+                    return {'name': {'ok': True, 'value': rel.rsplit('/', 1)[-1]}, 'type': 'file', 'uid': uid,
+                            'activeRevision': {'uid': rev, 'claimedDigests': {'sha1': sha(data)}}}
+                raise engine.CommandFailed('proton-drive', 'filesystem info', 1, f'Node not found: {rel.rsplit("/", 1)[-1]}')
+            if action == 'list':
+                if args == ('/trash',):
+                    return list(trashed_top)
+                rel_dir = '' if args[0] == self.remote else args[0].removeprefix(self.remote + '/')
+                prefix = f'{rel_dir}/' if rel_dir else ''
+                rows = []
+                for frel, (data, rev, uid) in tree_files.items():
+                    if frel.startswith(prefix) and '/' not in frel[len(prefix):]:
+                        rows.append({'name': {'ok': True, 'value': frel[len(prefix):]}, 'type': 'file', 'uid': uid,
+                                     'activeRevision': {'uid': rev, 'claimedDigests': {'sha1': sha(data)}}})
+                for drel, duid in sorted(tree_dirs.items()):
+                    if drel.startswith(prefix) and '/' not in drel[len(prefix):]:
+                        rows.append({'name': {'ok': True, 'value': drel[len(prefix):]}, 'type': 'folder', 'uid': duid})
+                return rows
+            if action == 'download':
+                path, staged, rev = args
+                rel = path.removeprefix(self.remote + '/')
+                Path(staged).write_bytes(tree_files[rel][0])
+                return {'failedItems': 0, 'transferredItems': 1}
+            if action == 'is-trashed':
+                uid, kind = args
+                return {'trashed': (uid, kind) in trashed_uids}
+            self.fail(f'Unexpected command: {action} {args}')
+
+        with patch.object(engine, 'proton', tree_proton), contextlib.redirect_stdout(io.StringIO()):
+            engine.sync(self.root, self.remote, self.state, preview=False, propagate_deletions=True)
+
+        notes_uid = tree_files['project/notes.txt'][2]
+        trashed_top.append({'name': {'ok': True, 'value': 'project'}, 'type': 'folder', 'uid': project_uid})
+        trashed_uids.add((notes_uid, 'file'))
+        trashed_uids.add((project_uid, 'folder'))
+        # moved.txt was moved outside the sync folder before project was trashed, so it is NOT in trashed_uids.
+        tree_files.clear()
+        tree_dirs.clear()
+
+        with patch.object(engine, 'proton', tree_proton), contextlib.redirect_stdout(io.StringIO()) as out:
+            held = engine.sync(self.root, self.remote, self.state, preview=False, propagate_deletions=True)
+        self.assertEqual(held, 1)
+        self.assertFalse((self.root / 'project' / 'notes.txt').exists())
+        self.assertEqual((self.root / 'project' / 'moved.txt').read_bytes(), b'keep me')
+        self.assertEqual(events(out.getvalue())['project/moved.txt']['action'], 'held-deletion')
+
+    def test_is_confirmed_trashed_uses_direct_sdk_check_when_session_active(self):
+        uid = 'f' * 22 + '~' + sha(b'file')[:22]
+        calls = []
+
+        class FakeProc:
+            def poll(self):
+                return None
+
+        class FakeSession:
+            proc = FakeProc()
+
+        def fake_proton(action, *args, **kwargs):
+            calls.append((action, args))
+            self.assertEqual(action, 'is-trashed')
+            return {'trashed': True}
+
+        with patch.object(engine, '_ACTIVE_SESSION', FakeSession()), patch.object(engine, 'proton', fake_proton):
+            self.assertTrue(engine.is_confirmed_trashed(uid, 'file', 'sub/file.txt', {}, {}))
+        self.assertEqual(calls, [('is-trashed', (uid, 'file'))])
+
+    def test_local_move_skips_empty_files_and_respects_propagate_deletions_false(self):
+        (self.root / 'data.txt').write_bytes(b'unique content')
+        (self.root / 'empty.txt').write_bytes(b'')
+        self.run_pass(deletions=True)
+
+        # With propagate_deletions=False, local rename must not invoke Drive move.
+        (self.root / 'data.txt').rename(self.root / 'renamed.txt')
+        actions = []
+
+        def record_proton(action, *args, **kwargs):
+            actions.append(action)
+            if action == 'move':
+                self.fail('Must not move Drive file when propagate_deletions=False or file is empty')
+            return self.proton(action, *args, **kwargs)
+
+        with patch.object(engine, 'proton', record_proton), contextlib.redirect_stdout(io.StringIO()) as out:
+            held = engine.sync(self.root, self.remote, self.state, preview=False, propagate_deletions=False)
+        self.assertEqual(held, 1)
+        self.assertIn('renamed.txt', self.cloud)
+        self.assertIn('data.txt', self.cloud)
+        self.assertEqual(events(out.getvalue())['data.txt']['action'], 'held-deletion')
+
+        # Even with propagate_deletions=True, renaming a 0-byte file must not match via EMPTY_SHA1.
+        (self.root / 'empty.txt').rename(self.root / 'empty2.txt')
+        with patch.object(engine, 'proton', record_proton), contextlib.redirect_stdout(io.StringIO()) as out:
+            engine.sync(self.root, self.remote, self.state, preview=False, propagate_deletions=True)
+        self.assertNotIn('move', actions)
+        self.assertIn('empty2.txt', self.cloud)
+        self.assertNotIn('empty.txt', self.cloud)

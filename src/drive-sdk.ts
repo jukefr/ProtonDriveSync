@@ -7,7 +7,7 @@ import { open, unlink } from 'node:fs/promises';
 import { CryptoProxy } from '@protontech/crypto';
 import { Api as CryptoApi } from '@protontech/crypto/proxy/endpoint/api.ts';
 import {
-    DriveEventType, MemoryCache, OpenPGPCryptoWithCryptoProxy, ProtonDriveClient,
+    DriveEventType, MemoryCache, OpenPGPCryptoWithCryptoProxy, ProtonDriveClient, ValidationError,
     type CachedCryptoMaterial, type NodeEntity,
 } from '@protontech/drive-sdk';
 import { LogLevel } from '@protontech/drive-sdk/telemetry';
@@ -22,20 +22,40 @@ const quiet = () => {};
 const logger = { debug: quiet, info: quiet, warn: quiet, error: quiet };
 const appDir = join(process.env.XDG_STATE_HOME || join(homedir(), '.local/state'), 'protondrivesync-sdk');
 const config: Config = {
-    clientUidPrefix: 'sdk-js-protondrivesync', appVersion: 'external-drive-protondrivesync@0.3.0', sdkVersion: '0.22.2',
+    clientUidPrefix: 'sdk-js-protondrivesync', appVersion: 'external-drive-protondrivesync@0.4.0', sdkVersion: '0.22.2',
     authClientId: 'external-drive', baseUrl: 'drive-api.proton.me', accountUrl: 'account.proton.me',
     appDir, cacheDir: appDir, logDir: appDir, enablePersistedEvents: false, enableConsoleLog: false,
     enableMetrics: false, logLevel: LogLevel.ERROR, credentialsStore: CredentialsStoreType.Keychain, unsafeCache: false,
 };
 class SafeError extends Error {}
 
+class ResettableCache<T> {
+    private inner = new MemoryCache<T>();
+    async clear() { this.inner = new MemoryCache<T>(); }
+    setEntity(key: string, value: T, tags?: string[]) { return this.inner.setEntity(key, value, tags); }
+    getEntity(key: string) { return this.inner.getEntity(key); }
+    iterateEntities(keys: string[]) { return this.inner.iterateEntities(keys); }
+    iterateEntitiesByTag(tag: string) { return this.inner.iterateEntitiesByTag(tag); }
+    removeEntities(keys: string[]) { return this.inner.removeEntities(keys); }
+}
+
 async function openBrowser(url: string) {
     const parsed = new URL(url);
     if (parsed.origin !== 'https://account.proton.me') throw new SafeError('Unexpected Proton sign-in address');
     await new Promise<void>((resolve, reject) => {
-        const child = spawn('xdg-open', [url], { stdio: 'ignore' });
-        child.once('error', () => reject(new SafeError('Could not open the default browser')));
-        child.once('exit', (code) => code === 0 ? resolve() : reject(new SafeError('Could not open the default browser')));
+        const child = spawn('xdg-open', [url], { detached: true, stdio: 'ignore' });
+        let settled = false;
+        const finish = (err?: Error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            child.unref();
+            if (err) reject(err);
+            else resolve();
+        };
+        const timer = setTimeout(() => finish(), 1500);
+        child.once('error', () => finish(new SafeError('Could not open the default browser')));
+        child.once('exit', (code) => finish(code === 0 ? undefined : new SafeError('Could not open the default browser')));
     });
 }
 
@@ -44,7 +64,7 @@ const oneTransfer = { failedItems: 0, transferredItems: 1 };
 const cursorId = /^[a-zA-Z0-9=_-]{1,256}$/;
 
 const arities: Record<string, number> = {
-    login: 0, serve: 0, info: 1, list: 1, 'list-children': 1, events: 2,
+    login: 0, serve: 0, info: 1, list: 1, 'list-children': 1, 'is-trashed': 2, events: 2,
     'create-folder': 2, upload: 5, download: 3, trash: 3, 'trash-folder': 2, move: 5,
 };
 
@@ -78,17 +98,21 @@ async function main([command, ...args]: string[]) {
         return { signedIn: credentials.isLoggedIn() };
     }
     if (!credentials.isLoggedIn()) throw new SafeError('Sign in from ProtonDriveSync Config first');
+    const entitiesCache = new ResettableCache<string>();
     const sdk = new ProtonDriveClient({
         config: { baseUrl: config.baseUrl, clientUid: await getOrGenerateClientUid(config, logger) },
         httpClient, account: addresses, srpModule: srp,
-        entitiesCache: new MemoryCache<string>(), cryptoCache: new MemoryCache<CachedCryptoMaterial>(),
+        entitiesCache, cryptoCache: new MemoryCache<CachedCryptoMaterial>(),
         openPGPCryptoModule: new OpenPGPCryptoWithCryptoProxy(CryptoProxy),
         telemetry: { getLogger: () => logger, recordMetric: quiet },
     });
-    async function resolve(path: string): Promise<NodeEntity> {
+    async function resolve(path: string, fresh = false): Promise<NodeEntity> {
         const parts = path.split('/');
         if (parts.shift() !== '' || parts.shift() !== 'my-files' || parts.some(p => !p || p === '.' || p === '..')) {
             throw new SafeError('Invalid Drive path');
+        }
+        if (fresh) {
+            await entitiesCache.clear();
         }
         let parent = await sdk.getMyFilesRootFolder();
         for (const name of parts) {
@@ -138,7 +162,7 @@ async function main([command, ...args]: string[]) {
                 if (!cursor) throw new SafeError('Drive did not provide an event checkpoint');
                 return { scope, cursor, changed };
             }
-            case 'info': return shape(await resolve(target));
+            case 'info': return shape(await resolve(target, true));
             case 'list': {
                 if (target === '/trash') return (await Array.fromAsync(sdk.iterateTrashedNodes())).map(shape);
                 const folder = await resolve(target);
@@ -149,17 +173,36 @@ async function main([command, ...args]: string[]) {
                 if (!nodeId.test(target)) throw new SafeError('Invalid Drive folder ID');
                 return (await Array.fromAsync(sdk.iterateFolderChildren(target))).map(shape);
             }
+            case 'is-trashed': {
+                if (!nodeId.test(target) || (a !== 'file' && a !== 'folder')) {
+                    throw new SafeError('Invalid Drive node ID');
+                }
+                await entitiesCache.clear();
+                let hierarchy: NodeEntity[];
+                try {
+                    hierarchy = await sdk.getNodeHierarchy(target);
+                } catch (error) {
+                    if (error instanceof ValidationError) return { trashed: false };
+                    throw error;
+                }
+                const leaf = hierarchy[hierarchy.length - 1];
+                if (!leaf || leaf.uid !== target || leaf.type !== a) {
+                    return { trashed: false };
+                }
+                const topTrashed = new Set(await Array.fromAsync(sdk.iterateTrashedNodeUids()));
+                return { trashed: hierarchy.some((item) => Boolean(item.trashTime) && topTrashed.has(item.uid)) };
+            }
             case 'create-folder': {
                 const parentUid = nodeId.test(target) ? target : (await resolve(target)).uid;
                 return shape(await sdk.createFolder(parentUid, a));
             }
             case 'trash': {
-                const node = await resolve(target);
+                const node = await resolve(target, true);
                 if (node.type !== 'file' || node.uid !== a || !nodeId.test(a) || node.activeRevision?.uid !== b) throw new SafeError('Drive file changed before trash');
                 return (await Array.fromAsync(sdk.trashNodes([node.uid]))).map(({ uid, ok }) => ({ uid, ok }));
             }
             case 'trash-folder': {
-                const node = await resolve(target);
+                const node = await resolve(target, true);
                 if (node.type !== 'folder' || node.uid !== a || !nodeId.test(a)) throw new SafeError('Drive folder changed before trash');
                 for await (const _child of sdk.iterateFolderChildren(node.uid)) {
                     throw new SafeError('Drive folder is not empty');
@@ -168,7 +211,7 @@ async function main([command, ...args]: string[]) {
             }
             case 'move': {
                 // move <oldPath> <newParentPath> <newName> <expectedUid> <expectedRevision>
-                const node = await resolve(target);
+                const node = await resolve(target, true);
                 if (node.type !== 'file' || node.uid !== c || !nodeId.test(c) || node.activeRevision?.uid !== d) {
                     throw new SafeError('Drive file changed before move');
                 }
@@ -176,16 +219,68 @@ async function main([command, ...args]: string[]) {
                 const oldName = target.slice(target.lastIndexOf('/') + 1);
                 const newParent = await resolve(a);
                 if (newParent.type !== 'folder') throw new SafeError('Destination Drive parent is not a folder');
-                if (oldParentPath !== a) {
-                    const results = await Array.fromAsync(sdk.moveNodes([node.uid], newParent.uid));
+                const moveOne = async (destParentUid: string) => {
+                    const results = await Array.fromAsync(sdk.moveNodes([node.uid], destParentUid));
                     if (results.length !== 1 || !results[0].ok || results[0].uid !== node.uid) {
                         throw new SafeError('Drive did not confirm moving this file');
                     }
+                };
+                if (oldParentPath === a) {
+                    if (oldName !== b) return shape(await sdk.renameNode(node.uid, b));
+                    return shape(node);
                 }
-                if (oldName !== b) {
-                    return shape(await sdk.renameNode(node.uid, b));
+                if (oldName === b) {
+                    await moveOne(newParent.uid);
+                    return shape(await sdk.getNode(node.uid));
                 }
-                return shape(await resolve(`${a}/${b}`));
+                let newParentHasOldName = false;
+                for await (const child of sdk.iterateFolderChildren(newParent.uid)) {
+                    if (!child.name.ok) throw new SafeError('Drive folder contains an unreadable name');
+                    if (child.name.value === b) throw new SafeError('Destination Drive path already exists');
+                    if (child.name.value === oldName) newParentHasOldName = true;
+                }
+                const oldParentUid = node.parentUid;
+                if (!newParentHasOldName) {
+                    await moveOne(newParent.uid);
+                    try {
+                        return shape(await sdk.renameNode(node.uid, b));
+                    } catch (error) {
+                        if (oldParentUid) {
+                            await Array.fromAsync(sdk.moveNodes([node.uid], oldParentUid)).catch(() => {});
+                        }
+                        throw error;
+                    }
+                }
+                let oldParentHasNewName = false;
+                if (oldParentUid) {
+                    for await (const child of sdk.iterateFolderChildren(oldParentUid)) {
+                        if (!child.name.ok) throw new SafeError('Drive folder contains an unreadable name');
+                        if (child.name.value === b) {
+                            oldParentHasNewName = true;
+                            break;
+                        }
+                    }
+                }
+                const stageName = oldParentHasNewName ? `.proton-sync-move-${crypto.randomUUID().slice(0, 12)}` : b;
+                await sdk.renameNode(node.uid, stageName);
+                try {
+                    await moveOne(newParent.uid);
+                } catch (error) {
+                    await sdk.renameNode(node.uid, oldName).catch(() => {});
+                    throw error;
+                }
+                if (stageName !== b) {
+                    try {
+                        return shape(await sdk.renameNode(node.uid, b));
+                    } catch (error) {
+                        if (oldParentUid) {
+                            await Array.fromAsync(sdk.moveNodes([node.uid], oldParentUid)).catch(() => {});
+                            await sdk.renameNode(node.uid, oldName).catch(() => {});
+                        }
+                        throw error;
+                    }
+                }
+                return shape(await sdk.getNode(node.uid));
             }
             case 'upload': {
                 const file = Bun.file(a);
@@ -196,7 +291,7 @@ async function main([command, ...args]: string[]) {
                     if (nodeId.test(c) && target === c) {
                         uploader = await sdk.getFileRevisionUploader(c, metadata);
                     } else {
-                        const node = await resolve(`${target}/${basename(a)}`);
+                        const node = await resolve(`${target}/${basename(a)}`, true);
                         if (node.type !== 'file' || node.uid !== c || node.activeRevision?.uid !== d) {
                             throw new SafeError('Drive revision changed before upload');
                         }
@@ -211,15 +306,24 @@ async function main([command, ...args]: string[]) {
             }
             case 'download': {
                 if (!nodeId.test(target)) {
-                    const node = await resolve(target);
+                    const node = await resolve(target, true);
                     if (node.type !== 'file' || !node.activeRevision || node.activeRevision.uid !== b ||
                         node.mediaType?.startsWith('application/vnd.proton.')) throw new SafeError('Drive revision is not downloadable');
                 }
-                const download = await sdk.getFileRevisionDownloader(b);
                 const handle = await open(a, 'wx', 0o600);
                 let complete = false;
                 try {
-                    const stream = new WritableStream<Uint8Array>({ write: (chunk) => handle.writeFile(chunk) });
+                    const download = await sdk.getFileRevisionDownloader(b);
+                    const stream = new WritableStream<Uint8Array>({
+                        write: async (chunk) => {
+                            let offset = 0;
+                            while (offset < chunk.byteLength) {
+                                const { bytesWritten } = await handle.write(chunk, offset, chunk.byteLength - offset);
+                                if (bytesWritten === 0) throw new SafeError('Could not write downloaded file');
+                                offset += bytesWritten;
+                            }
+                        },
+                    });
                     await download.downloadToStream(stream).completion();
                     complete = true;
                 } finally {

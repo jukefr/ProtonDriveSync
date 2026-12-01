@@ -2,6 +2,7 @@
 #include <QDBusConnection>
 #include <QDBusInterface>
 #include <QIcon>
+#include <QPointer>
 #include <QQmlApplicationEngine>
 #include <QQmlContext>
 #include <QQuickStyle>
@@ -14,7 +15,7 @@ int main(int argc, char **argv) {
     QApplication app(argc, argv);
     app.setApplicationName("ProtonDriveSync");
     app.setApplicationDisplayName("ProtonDriveSync");
-    app.setApplicationVersion("0.3.0");
+    app.setApplicationVersion("0.4.0");
     app.setDesktopFileName("protondrivesync");
     app.setWindowIcon(QIcon::fromTheme("protondrivesync"));
 
@@ -35,7 +36,7 @@ int main(int argc, char **argv) {
     TrayController tray(&backend);
     if (bus.isConnected())
         bus.registerObject(QStringLiteral("/App"), &tray, QDBusConnection::ExportScriptableSlots | QDBusConnection::ExportAllSlots);
-    app.setQuitOnLastWindowClosed(!tray.available());
+    app.setQuitOnLastWindowClosed(!tray.available() && !startInTray);
     QQmlApplicationEngine engine;
     engine.rootContext()->setContextProperty("theme", &theme);
     engine.rootContext()->setContextProperty("backend", &backend);
@@ -43,10 +44,21 @@ int main(int argc, char **argv) {
     engine.load(QUrl("qrc:/Main.qml"));
     if (engine.rootObjects().isEmpty())
         return 1;
-    if (auto *window = qobject_cast<QWindow *>(engine.rootObjects().constFirst())) {
+    QPointer<QWindow> window = qobject_cast<QWindow *>(engine.rootObjects().constFirst());
+    QObject::connect(&tray, &TrayController::availableChanged, &app, [&app, &tray] {
+        app.setQuitOnLastWindowClosed(!tray.available());
+    });
+    QObject::connect(&tray, &TrayController::trayWaitTimedOut, &app, [&app, &tray, window, startInTray] {
+        if (!tray.available() && startInTray) {
+            app.setQuitOnLastWindowClosed(true);
+            if (!window || !window->isVisible())
+                app.quit();
+        }
+    });
+    if (window) {
         tray.setWindow(window);
-        if (tray.available() && startInTray)
-            window->hide();
+        if (!startInTray)
+            window->show();
     }
     return app.exec();
 }

@@ -144,6 +144,12 @@ class SessionLockTests(unittest.TestCase):
             third = proton_folder_sync.scan_local(root, stat_cache=cache)
             self.assertNotEqual(first["doc.txt"], third["doc.txt"])
 
+    def test_auth_check_returns_75_when_session_lock_is_busy(self):
+        with mock.patch.object(proton_folder_sync, "proton",
+                               side_effect=proton_folder_sync.SessionBusy("busy")), \
+             mock.patch("sys.argv", ["sync", "auth-check"]):
+            self.assertEqual(proton_folder_sync.main(), 75)
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4,6 +4,8 @@
 #include <QAction>
 #include <QCoreApplication>
 #include <QCursor>
+#include <QDBusConnection>
+#include <QDBusServiceWatcher>
 #include <QGuiApplication>
 #include <QIcon>
 #include <QJsonArray>
@@ -14,17 +16,94 @@
 #include <QPainterPath>
 #include <QPixmap>
 #include <QProcess>
+#include <QProcessEnvironment>
 #include <QScreen>
 #include <QTimer>
 #include <QWindow>
 
+namespace {
+QProcessEnvironment cleanHostEnv()
+{
+    auto env = QProcessEnvironment::systemEnvironment();
+    if (!env.contains(QStringLiteral("PROTONDRIVESYNC_APPIMAGE_ENV")))
+        return env;
+    const auto restore = [&env](const QString &name, const QString &saved) {
+        if (env.contains(saved) && !env.value(saved).isEmpty())
+            env.insert(name, env.value(saved));
+        else
+            env.remove(name);
+    };
+    restore(QStringLiteral("LD_LIBRARY_PATH"), QStringLiteral("PROTONDRIVESYNC_ORIG_LD_LIBRARY_PATH"));
+    restore(QStringLiteral("QT_PLUGIN_PATH"), QStringLiteral("PROTONDRIVESYNC_ORIG_QT_PLUGIN_PATH"));
+    restore(QStringLiteral("QML2_IMPORT_PATH"), QStringLiteral("PROTONDRIVESYNC_ORIG_QML2_IMPORT_PATH"));
+    restore(QStringLiteral("QML_IMPORT_PATH"), QStringLiteral("PROTONDRIVESYNC_ORIG_QML_IMPORT_PATH"));
+    return env;
+}
+
+bool runHyprctl(const QStringList &args, QByteArray *stdoutOut = nullptr, int *exitCodeOut = nullptr)
+{
+    QProcess proc;
+    proc.setProcessEnvironment(cleanHostEnv());
+    proc.start(QStringLiteral("hyprctl"), args);
+    if (!proc.waitForFinished(500))
+        return false;
+    if (stdoutOut)
+        *stdoutOut = proc.readAllStandardOutput();
+    if (exitCodeOut)
+        *exitCodeOut = proc.exitCode();
+    return true;
+}
+}
+
 TrayController::TrayController(Backend *backend, QObject *parent)
     : QObject(parent), m_backend(backend)
 {
-    m_available = QSystemTrayIcon::isSystemTrayAvailable();
-    if (!m_available)
-        return;
+    tryInitTray();
+    if (!m_available) {
+        auto bus = QDBusConnection::sessionBus();
+        if (bus.isConnected()) {
+            m_trayWatcher = new QDBusServiceWatcher(
+                QStringLiteral("org.kde.StatusNotifierWatcher"), bus,
+                QDBusServiceWatcher::WatchForRegistration, this);
+            connect(m_trayWatcher, &QDBusServiceWatcher::serviceRegistered, this, [this] {
+                QTimer::singleShot(100, this, &TrayController::tryInitTray);
+            });
+        }
+        m_retryTimer = new QTimer(this);
+        m_retryTimer->setInterval(1000);
+        connect(m_retryTimer, &QTimer::timeout, this, [this] {
+            tryInitTray();
+            if (m_available)
+                return;
+            if (++m_retryAttempts >= 30) {
+                m_retryTimer->stop();
+                emit trayWaitTimedOut();
+            }
+        });
+        m_retryTimer->start();
+    }
+}
 
+void TrayController::tryInitTray()
+{
+    if (m_available || !QSystemTrayIcon::isSystemTrayAvailable())
+        return;
+    initTray();
+    if (m_retryTimer) {
+        m_retryTimer->stop();
+        m_retryTimer->deleteLater();
+        m_retryTimer = nullptr;
+    }
+    if (m_trayWatcher) {
+        m_trayWatcher->deleteLater();
+        m_trayWatcher = nullptr;
+    }
+    emit availableChanged();
+}
+
+void TrayController::initTray()
+{
+    m_available = true;
     m_menu = new QMenu();
     m_statusAction = m_menu->addAction(tr("Checking…"));
     m_statusAction->setEnabled(false);
@@ -44,7 +123,7 @@ TrayController::TrayController(Backend *backend, QObject *parent)
     connect(m_toggleSyncAction, &QAction::triggered, this, [this] {
         if (m_backend->active()) {
             m_backend->stop();
-        } else if (m_backend->approved()) {
+        } else if (m_backend->canStart()) {
             m_backend->start();
         } else {
             showWindow();
@@ -74,6 +153,10 @@ TrayController::~TrayController()
 void TrayController::setWindow(QWindow *window)
 {
     m_window = window;
+    if (m_window && m_backend) {
+        m_backend->setWindowVisible(m_window->isVisible());
+        connect(m_window, &QWindow::visibleChanged, m_backend, &Backend::setWindowVisible);
+    }
 }
 
 void TrayController::showWindow()
@@ -83,10 +166,9 @@ void TrayController::showWindow()
     const bool isHyprland = !qEnvironmentVariableIsEmpty("HYPRLAND_INSTANCE_SIGNATURE");
     int cx = -1, cy = -1;
     if (isHyprland) {
-        QProcess proc;
-        proc.start(QStringLiteral("hyprctl"), {QStringLiteral("-j"), QStringLiteral("cursorpos")});
-        if (proc.waitForFinished(500)) {
-            const auto obj = QJsonDocument::fromJson(proc.readAllStandardOutput()).object();
+        QByteArray out;
+        if (runHyprctl({QStringLiteral("-j"), QStringLiteral("cursorpos")}, &out)) {
+            const auto obj = QJsonDocument::fromJson(out).object();
             if (obj.contains("x") && obj.contains("y")) {
                 cx = obj.value("x").toInt();
                 cy = obj.value("y").toInt();
@@ -120,13 +202,13 @@ void TrayController::positionNearTray()
     const int h = m_window->height() > 0 ? m_window->height() : 580;
     constexpr int margin = 8;
 
-    int x = qBound(avail.left() + margin, anchor.x() - w / 2, avail.right() - w - margin);
-    int y;
-    if (anchor.y() < avail.top() + avail.height() / 2)
-        y = avail.top() + margin;
-    else
-        y = avail.bottom() - h - margin;
-    y = qBound(avail.top() + margin, y, avail.bottom() - h - margin);
+    const int minX = avail.left() + margin;
+    const int maxX = qMax(minX, avail.right() - w - margin);
+    const int minY = avail.top() + margin;
+    const int maxY = qMax(minY, avail.bottom() - h - margin);
+    const int x = qBound(minX, anchor.x() - w / 2, maxX);
+    int y = (anchor.y() < avail.top() + avail.height() / 2) ? minY : maxY;
+    y = qBound(minY, y, maxY);
     m_window->setPosition(x, y);
 }
 
@@ -136,14 +218,13 @@ void TrayController::positionOnHyprland(int cx, int cy, int attempt)
         return;
 
     // Locate our Hyprland client address by PID (retry briefly while Wayland maps the surface).
-    QProcess clientsProc;
-    clientsProc.start(QStringLiteral("hyprctl"), {QStringLiteral("-j"), QStringLiteral("clients")});
-    if (!clientsProc.waitForFinished(500))
+    QByteArray clientsOut;
+    if (!runHyprctl({QStringLiteral("-j"), QStringLiteral("clients")}, &clientsOut))
         return;
     QString addr;
     bool isFloating = false;
     const qint64 myPid = QCoreApplication::applicationPid();
-    for (const auto &val : QJsonDocument::fromJson(clientsProc.readAllStandardOutput()).array()) {
+    for (const auto &val : QJsonDocument::fromJson(clientsOut).array()) {
         const auto obj = val.toObject();
         if (obj.value("pid").toVariant().toLongLong() == myPid) {
             addr = obj.value("address").toString();
@@ -161,13 +242,12 @@ void TrayController::positionOnHyprland(int cx, int cy, int attempt)
     }
 
     // Read monitor geometry & reserved taskbar margins, preferring the monitor containing the click.
-    QProcess monProc;
-    monProc.start(QStringLiteral("hyprctl"), {QStringLiteral("-j"), QStringLiteral("monitors")});
-    if (!monProc.waitForFinished(500))
+    QByteArray monOut;
+    if (!runHyprctl({QStringLiteral("-j"), QStringLiteral("monitors")}, &monOut))
         return;
     QJsonObject mon;
     QJsonObject focusedMon;
-    const auto mons = QJsonDocument::fromJson(monProc.readAllStandardOutput()).array();
+    const auto mons = QJsonDocument::fromJson(monOut).array();
     for (const auto &val : mons) {
         const auto obj = val.toObject();
         if (obj.value("focused").toBool())
@@ -228,18 +308,15 @@ void TrayController::positionOnHyprland(int cx, int cy, int attempt)
         "hl.dispatch(hl.dsp.window.move({ x = %4, y = %5, exact = true, window = \"%1\" })); "
         "hl.dispatch(hl.dsp.window.bring_to_top(\"%1\"))")
         .arg(target).arg(w).arg(h).arg(x).arg(y);
-    QProcess evalProc;
-    evalProc.start(QStringLiteral("hyprctl"), {QStringLiteral("eval"), lua});
-    if (evalProc.waitForFinished(500)) {
-        const auto out = evalProc.readAllStandardOutput();
-        if (evalProc.exitCode() == 0 && !out.startsWith("error:"))
+    QByteArray evalOut;
+    int evalCode = -1;
+    if (runHyprctl({QStringLiteral("eval"), lua}, &evalOut, &evalCode)) {
+        if (evalCode == 0 && !evalOut.startsWith("error:"))
             return;
     }
     // Fallback for older Hyprland (< 0.56) string dispatchers.
     const auto runDispatch = [](const QStringList &args) {
-        QProcess p;
-        p.start(QStringLiteral("hyprctl"), QStringList{QStringLiteral("dispatch")} + args);
-        p.waitForFinished(500);
+        runHyprctl(QStringList{QStringLiteral("dispatch")} + args);
     };
     if (!isFloating)
         runDispatch({QStringLiteral("setfloating"), target});
@@ -288,7 +365,9 @@ void TrayController::syncStateChanged()
     m_statusAction->setText(statusText);
     m_folderAction->setEnabled(!m_backend->folder().isEmpty());
     m_toggleSyncAction->setEnabled(!m_backend->busy());
-    m_toggleSyncAction->setText(m_backend->active() ? tr("Pause sync") : tr("Resume sync"));
+    m_toggleSyncAction->setText(m_backend->active()
+        ? tr("Pause sync")
+        : (m_backend->canStart() ? tr("Resume sync") : tr("Open to start sync")));
 }
 
 QIcon TrayController::makeIcon(const QString &syncState, int progressPct)

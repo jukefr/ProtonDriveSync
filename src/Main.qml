@@ -4,7 +4,7 @@ import QtQuick.Layouts
 
 Basic.ApplicationWindow {
     id: window
-    visible: true
+    visible: false
     width: 400
     height: 580
     minimumWidth: 400
@@ -245,15 +245,18 @@ Basic.ApplicationWindow {
                         }
                     }
                     Action {
-                        text: backend.connected ? qsTr("Check again") : qsTr("Sign in…")
-                        quiet: backend.connected
-                        enabled: !backend.busy && !backend.checkingConnection && (backend.connected || window.canConfigure)
-                        onClicked: backend.connected ? backend.checkConnection() : backend.login()
+                        text: backend.signingIn ? qsTr("Cancel")
+                            : (backend.connected ? qsTr("Check again") : qsTr("Sign in…"))
+                        quiet: backend.connected && !backend.signingIn
+                        enabled: backend.signingIn
+                            || (!backend.busy && !backend.checkingConnection && (backend.connected || window.canConfigure))
+                        onClicked: backend.signingIn ? backend.cancelLogin()
+                            : (backend.connected ? backend.checkConnection() : backend.login())
                     }
                     Action {
                         text: qsTr("Check")
                         quiet: true
-                        visible: !backend.connected
+                        visible: !backend.connected && !backend.signingIn
                         enabled: !backend.busy && !backend.checkingConnection
                         Accessible.name: qsTr("Check sign-in")
                         onClicked: backend.checkConnection()
@@ -698,7 +701,7 @@ Basic.ApplicationWindow {
                 Layout.preferredHeight: 7
                 radius: 4
                 color: backend.active ? window.stateColor(backend.syncState)
-                                      : backend.approved ? window.accent : window.secondary
+                                      : backend.canStart ? window.accent : window.secondary
             }
             Caption {
                 Layout.fillWidth: true
@@ -709,13 +712,14 @@ Basic.ApplicationWindow {
             Action {
                 text: qsTr("Preview")
                 visible: !backend.active
-                suggested: !backend.approved
+                suggested: !backend.canStart
                 enabled: window.canConfigure && window.hasPaths
                 onClicked: { window.activity = true; backend.preview() }
             }
             Action {
-                visible: backend.active || backend.approved
-                text: backend.active ? qsTr("Pause sync") : qsTr("Start sync")
+                visible: backend.active || backend.canStart
+                text: backend.active ? qsTr("Pause sync")
+                    : (backend.approved ? qsTr("Start sync") : qsTr("Resume sync"))
                 suggested: !backend.active
                 enabled: !backend.busy
                 onClicked: backend.active ? backend.stop() : backend.start()

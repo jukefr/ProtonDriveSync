@@ -6,13 +6,15 @@
 
 class Backend;
 class QAction;
+class QDBusServiceWatcher;
 class QMenu;
+class QTimer;
 class QWindow;
 
 class TrayController : public QObject
 {
     Q_OBJECT
-    Q_PROPERTY(bool available READ available CONSTANT)
+    Q_PROPERTY(bool available READ available NOTIFY availableChanged)
 
 public:
     explicit TrayController(Backend *backend, QObject *parent = nullptr);
@@ -21,6 +23,10 @@ public:
     bool available() const { return m_available; }
     void setWindow(QWindow *window);
 
+signals:
+    void availableChanged();
+    void trayWaitTimedOut();
+
 public slots:
     void showWindow();
     void toggleWindow();
@@ -28,8 +34,10 @@ public slots:
 private slots:
     void syncStateChanged();
     void onActivated(QSystemTrayIcon::ActivationReason reason);
+    void tryInitTray();
 
 private:
+    void initTray();
     static QIcon makeIcon(const QString &syncState, int progressPct = -1);
     void positionNearTray();
     void positionOnHyprland(int cx, int cy, int attempt = 0);
@@ -37,6 +45,9 @@ private:
     Backend *m_backend = nullptr;
     QPointer<QWindow> m_window;
     bool m_available = false;
+    int m_retryAttempts = 0;
+    QTimer *m_retryTimer = nullptr;
+    QDBusServiceWatcher *m_trayWatcher = nullptr;
     QSystemTrayIcon *m_tray = nullptr;
     QMenu *m_menu = nullptr;
     QAction *m_statusAction = nullptr;

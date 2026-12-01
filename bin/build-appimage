@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 ROOT=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-VERSION=${1:-0.3.0}
+VERSION=${1:-0.4.0}
 OUT="$ROOT/dist/ProtonDriveSync-${VERSION}-x86_64.AppImage"
 
 "$ROOT/bin/build"
@@ -22,6 +22,16 @@ cat > "$WORK/AppRun" <<'EOF'
 #!/bin/sh
 set -eu
 HERE=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+if [ "${1:-}" = "--engine" ]; then
+    shift
+    export PROTONDRIVESYNC_SDK="$HERE/usr/share/protondrivesync/protondrivesync-sdk"
+    exec /usr/bin/python3 "$HERE/usr/share/protondrivesync/proton_folder_sync.py" "$@"
+fi
+export PROTONDRIVESYNC_APPIMAGE_ENV=1
+export PROTONDRIVESYNC_ORIG_LD_LIBRARY_PATH="${LD_LIBRARY_PATH:-}"
+export PROTONDRIVESYNC_ORIG_QT_PLUGIN_PATH="${QT_PLUGIN_PATH:-}"
+export PROTONDRIVESYNC_ORIG_QML2_IMPORT_PATH="${QML2_IMPORT_PATH:-}"
+export PROTONDRIVESYNC_ORIG_QML_IMPORT_PATH="${QML_IMPORT_PATH:-}"
 export LD_LIBRARY_PATH="$HERE/usr/lib${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 export QT_PLUGIN_PATH="$HERE/usr/plugins"
 export QML2_IMPORT_PATH="$HERE/usr/qml"

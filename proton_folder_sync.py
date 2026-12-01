@@ -5,6 +5,7 @@ import argparse
 import contextlib
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
 import fcntl
 from fnmatch import fnmatchcase
 import hashlib
@@ -14,6 +15,7 @@ from pathlib import Path
 import re
 import select
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -33,6 +35,7 @@ DEFAULT_IGNORE_PATTERNS = (
     '~$*', '.~*',
 )
 HEX_SHA1 = re.compile(r'[a-fA-F0-9]{40}')
+EMPTY_SHA1 = hashlib.sha1(b'').hexdigest()
 ROOT = '/my-files'
 MAX_DELETIONS = 25
 UID_PART = r'(?:[a-zA-Z0-9=_-]{88,108}|[a-zA-Z0-9_-]{22})'
@@ -154,6 +157,10 @@ def _sdk_helper() -> Path:
     return helper.resolve()
 
 
+class SessionBusy(RuntimeError):
+    pass
+
+
 @contextlib.contextmanager
 def _session_lock(timeout: float = 10.0):
     # The SDK refreshes tokens in-process. Serialize calls so a separate process
@@ -169,7 +176,7 @@ def _session_lock(timeout: float = 10.0):
             except BlockingIOError:
                 remaining = deadline - time.monotonic()
                 if remaining <= 0:
-                    raise RuntimeError('Another Proton Drive operation is running; try again shortly') from None
+                    raise SessionBusy('Another Proton Drive operation is running; try again shortly') from None
                 time.sleep(min(0.1, remaining))
         yield
 
@@ -252,9 +259,12 @@ _ACTIVE_SESSION: _ProtonSession | None = None
 def proton_session(lock_timeout: float = 10.0):
     """Reuse one warm SDK helper process across all calls in a sync pass."""
     global _ACTIVE_SESSION
-    if _ACTIVE_SESSION is not None or proton is not _default_proton:
+    if (_ACTIVE_SESSION is not None and _ACTIVE_SESSION.proc.poll() is None) or proton is not _default_proton:
         yield
         return
+    if _ACTIVE_SESSION is not None:
+        _ACTIVE_SESSION.close()
+        _ACTIVE_SESSION = None
     helper = _sdk_helper()
     with _session_lock(lock_timeout):
         session = _ProtonSession(helper)
@@ -267,7 +277,7 @@ def proton_session(lock_timeout: float = 10.0):
 
 
 def proton(command: str, *args: str, timeout: int = 120, lock_timeout: float = 10.0) -> dict | list:
-    if _ACTIVE_SESSION is not None and command not in ('login', 'version'):
+    if _ACTIVE_SESSION is not None and _ACTIVE_SESSION.proc.poll() is None and command not in ('login', 'version'):
         return _ACTIVE_SESSION.call(command, *args, timeout=timeout)
     helper = _sdk_helper()
     with _session_lock(min(lock_timeout, float(timeout))):
@@ -294,7 +304,8 @@ def cloud_file(node: dict) -> CloudFile:
 
 
 def scan_cloud_tree(root: str, patterns: tuple[str, ...] = (), *,
-                    replace_defaults: bool = False, root_uid: str = '') -> tuple[dict[str, CloudFile], dict[str, str], dict[str, str]]:
+                    replace_defaults: bool = False, root_uid: str = '',
+                    nonempty_dirs: set[str] | None = None) -> tuple[dict[str, CloudFile], dict[str, str], dict[str, str]]:
     files, dirs, blocked = {}, {'': root_uid}, {}
     queue = [('', root_uid)]
     seen_uids = set()
@@ -330,6 +341,8 @@ def scan_cloud_tree(root: str, patterns: tuple[str, ...] = (), *,
                     raise RuntimeError(f'Duplicate Drive name in {parent!r}: {name!r}')
                 names.add(name)
                 if not valid_component(name) or ignored(name, patterns, replace_defaults=replace_defaults):
+                    if nonempty_dirs is not None:
+                        nonempty_dirs.add(parent)
                     continue
                 rel = f'{parent}/{name}' if parent else name
                 kind = node.get('type')
@@ -342,10 +355,14 @@ def scan_cloud_tree(root: str, patterns: tuple[str, ...] = (), *,
                     queue.append((rel, uid))
                 elif (node.get('mediaType') or '').startswith('application/vnd.proton.'):
                     blocked[rel] = 'Native Proton item; export it in the browser and upload it as a regular file'
+                    if nonempty_dirs is not None:
+                        nonempty_dirs.add(parent)
                 elif kind == 'file' and node.get('activeRevision'):
                     files[rel] = cloud_file(node)
                 else:
                     blocked[rel] = 'Drive item has an unsupported type or no downloadable revision'
+                    if nonempty_dirs is not None:
+                        nonempty_dirs.add(parent)
     return files, dirs, blocked
 
 
@@ -515,9 +532,16 @@ def remote_folder(remote: str) -> dict | None:
     return info
 
 
+def _status_payload(remote: str, status: str, **extra: object) -> dict[str, object]:
+    payload: dict[str, object] = {'remote': remote, 'status': status, **extra}
+    invocation = os.environ.get('INVOCATION_ID', '')
+    if invocation:
+        payload['invocation'] = invocation
+    return payload
+
+
 def progress(remote: str, done: int, total: int) -> None:
-    print('@protondrivesync ' + json.dumps({'remote': remote, 'status': 'syncing',
-                                            'done': done, 'total': total},
+    print('@protondrivesync ' + json.dumps(_status_payload(remote, 'syncing', done=done, total=total),
                                            ensure_ascii=True, separators=(',', ':')), flush=True)
 
 
@@ -563,7 +587,8 @@ def move_local(root: Path, local_stat: os.stat_result, old_rel: str, new_rel: st
 
 def move_drive(root: Path, local_stat: os.stat_result, remote: str, root_uid: str, old_rel: str, new_rel: str,
                entry: CloudFile, expected_sha1: str, dirs: set[str],
-               ignore_patterns: tuple[str, ...] = (), *, replace_defaults: bool = False) -> CloudFile:
+               ignore_patterns: tuple[str, ...] = (), *, replace_defaults: bool = False,
+               dir_uids: dict[str, str] | None = None) -> CloudFile:
     if not NODE_UID.fullmatch(entry.uid):
         raise RuntimeError('Cannot safely move a Drive item without a valid node ID')
     folder = remote_folder(remote)
@@ -577,8 +602,10 @@ def move_drive(root: Path, local_stat: os.stat_result, remote: str, root_uid: st
     for part in new_rel.split('/')[:-1]:
         child = f'{parent}/{part}' if parent else part
         if child not in dirs:
-            proton('create-folder', f'{remote}/{parent}' if parent else remote, part)
+            created = proton('create-folder', f'{remote}/{parent}' if parent else remote, part)
             dirs.add(child)
+            if dir_uids is not None and isinstance(created, dict) and isinstance(created.get('uid'), str) and created['uid']:
+                dir_uids[child] = created['uid']
         parent = child
     new_parent_remote = f'{remote}/{parent}' if parent else remote
     new_name = new_rel.rsplit('/', 1)[-1]
@@ -602,16 +629,22 @@ def resolve_content_conflict(root: Path, remote: str, rel: str, lhash: str, entr
 
 def sync(root: Path, remote: str, state_dir: Path, *, preview: bool, propagate_deletions: bool = False,
          event_checkpoint: dict | None = None, ignore_patterns: tuple[str, ...] = (),
-         replace_defaults: bool = False, resolve_conflicts: bool = False) -> int:
+         replace_defaults: bool = False, resolve_conflicts: bool = False,
+         local_writes: dict[str, tuple[int, int] | str | None] | None = None) -> int:
     with proton_session():
         return _sync_pass(root, remote, state_dir, preview=preview, propagate_deletions=propagate_deletions,
                           event_checkpoint=event_checkpoint, ignore_patterns=ignore_patterns,
-                          replace_defaults=replace_defaults, resolve_conflicts=resolve_conflicts)
+                          replace_defaults=replace_defaults, resolve_conflicts=resolve_conflicts,
+                          local_writes=local_writes)
+
+
+_default_sync = sync
 
 
 def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propagate_deletions: bool = False,
                event_checkpoint: dict | None = None, ignore_patterns: tuple[str, ...] = (),
-               replace_defaults: bool = False, resolve_conflicts: bool = False) -> int:
+               replace_defaults: bool = False, resolve_conflicts: bool = False,
+               local_writes: dict[str, tuple[int, int] | str | None] | None = None) -> int:
     local_stat = root.stat(follow_symlinks=False)
     if not stat.S_ISDIR(local_stat.st_mode):
         raise RuntimeError('Local folder is unavailable')
@@ -623,8 +656,12 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
     local_cache = dict(state.get('localCache', {})) if isinstance(state, dict) and isinstance(state.get('localCache'), dict) else {}
     local = scan_local(root, local_stat, ignore_patterns, replace_defaults=replace_defaults, stat_cache=local_cache)
     local_dirs = scan_local_dirs(root, local_stat, ignore_patterns, replace_defaults=replace_defaults)
+    nonempty_cloud_dirs: set[str] = set()
     if info is not None:
-        cloud, dir_uids, blocked = scan_cloud_tree(remote, ignore_patterns, replace_defaults=replace_defaults, root_uid=info['uid'])
+        cloud, dir_uids, blocked = scan_cloud_tree(
+            remote, ignore_patterns, replace_defaults=replace_defaults,
+            root_uid=info['uid'], nonempty_dirs=nonempty_cloud_dirs,
+        )
         dirs = set(dir_uids)
         verify_local_root(root, local_stat)
     else:
@@ -643,6 +680,7 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             save(state_path, state)
     previous = state['files']
     pending = state.setdefault('pendingDeletes', {})
+    prev_folders = state.setdefault('folders', {})
     # Remember exclusions until matching copies are verified after re-inclusion.
     # Otherwise a disappearance while ignored could be propagated as deletion.
     excluded = set(state.get('excludedFiles', []))
@@ -659,6 +697,37 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
     # Detect unambiguous 1-to-1 renames/moves before planning deletions/uploads/downloads.
     def is_remote_obstructed(rel: str) -> bool:
         return rel in dirs or rel in blocked or any(str(p) in cloud or str(p) in blocked for p in Path(rel).parents)
+
+    def is_local_obstructed(rel: str) -> bool:
+        if rel in local or rel in local_dirs or any(str(p) in local for p in Path(rel).parents):
+            return True
+        return not local_missing(root, local_stat, rel, ignore_patterns, replace_defaults=replace_defaults)
+
+    def record_local_write(rel: str, kind: str) -> None:
+        if local_writes is None:
+            return
+        if kind == 'gone':
+            local_writes[rel] = None
+        elif kind == 'dir':
+            local_writes[rel] = 'dir'
+        else:
+            try:
+                st = (root / rel).lstat()
+            except OSError:
+                return
+            if stat.S_ISREG(st.st_mode):
+                local_writes[rel] = (st.st_mtime_ns, st.st_size)
+
+    def record_local_parents(rel: str) -> None:
+        if '/' not in rel:
+            return
+        parent = Path(rel).parent
+        while parent != Path('.'):
+            p_rel = parent.as_posix()
+            if p_rel not in local_dirs:
+                local_dirs.add(p_rel)
+                record_local_write(p_rel, 'dir')
+            parent = parent.parent
 
     remote_moves: dict[str, str] = {}
     local_moves: dict[str, str] = {}
@@ -679,34 +748,39 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
         new_rels = cloud_added_by_uid.get(uid)
         if len(old_rels) == 1 and new_rels and len(new_rels) == 1:
             old_rel, new_rel = old_rels[0], new_rels[0]
-            if not (root / new_rel).exists():
+            if not is_local_obstructed(new_rel):
                 remote_moves[old_rel] = new_rel
                 moved_paths.update((old_rel, new_rel))
 
-    # 2) Local rename/move -> Drive move (matched unambiguously 1-to-1 by content SHA-1).
-    local_added_by_sha: dict[str, list[str]] = {}
-    for rel, digest in local.items():
-        if rel not in cloud and rel not in previous and rel not in pending and rel not in excluded and rel not in moved_paths:
-            if not ignored_path(rel, ignore_patterns, replace_defaults=replace_defaults) and not is_remote_obstructed(rel):
-                local_added_by_sha.setdefault(digest, []).append(rel)
-    local_missing_by_sha: dict[str, list[str]] = {}
-    for rel, prev in previous.items():
-        if rel not in local and rel in cloud and rel not in pending and rel not in excluded and rel not in moved_paths:
-            entry = cloud[rel]
-            if (not ignored_path(rel, ignore_patterns, replace_defaults=replace_defaults)
-                    and (entry.uid, entry.revision) == tuple(prev[1:])
-                    and NODE_UID.fullmatch(entry.uid)
-                    and local_missing(root, local_stat, rel, ignore_patterns, replace_defaults=replace_defaults)):
-                local_missing_by_sha.setdefault(prev[0], []).append(rel)
-    for digest, old_rels in local_missing_by_sha.items():
-        new_rels = local_added_by_sha.get(digest)
-        if len(old_rels) == 1 and new_rels and len(new_rels) == 1:
-            old_rel, new_rel = old_rels[0], new_rels[0]
-            local_moves[old_rel] = new_rel
-            moved_paths.update((old_rel, new_rel))
+    # 2) Local rename/move -> Drive move (matched unambiguously 1-to-1 by non-empty content SHA-1).
+    if propagate_deletions:
+        local_added_by_sha: dict[str, list[str]] = {}
+        for rel, digest in local.items():
+            if digest == EMPTY_SHA1:
+                continue
+            if rel not in cloud and rel not in previous and rel not in pending and rel not in excluded and rel not in moved_paths:
+                if not ignored_path(rel, ignore_patterns, replace_defaults=replace_defaults) and not is_remote_obstructed(rel):
+                    local_added_by_sha.setdefault(digest, []).append(rel)
+        local_missing_by_sha: dict[str, list[str]] = {}
+        for rel, prev in previous.items():
+            if prev[0] == EMPTY_SHA1:
+                continue
+            if rel not in local and rel in cloud and rel not in pending and rel not in excluded and rel not in moved_paths:
+                entry = cloud[rel]
+                if (not ignored_path(rel, ignore_patterns, replace_defaults=replace_defaults)
+                        and (entry.uid, entry.revision) == tuple(prev[1:])
+                        and NODE_UID.fullmatch(entry.uid)
+                        and local_missing(root, local_stat, rel, ignore_patterns, replace_defaults=replace_defaults)):
+                    local_missing_by_sha.setdefault(prev[0], []).append(rel)
+        for digest, old_rels in local_missing_by_sha.items():
+            new_rels = local_added_by_sha.get(digest)
+            if len(old_rels) == 1 and new_rels and len(new_rels) == 1:
+                old_rel, new_rel = old_rels[0], new_rels[0]
+                local_moves[old_rel] = new_rel
+                moved_paths.update((old_rel, new_rel))
 
     plan = {}
-    trashed_uids = None
+    trash_cache: dict[str, set[str]] = {}
     present_uids = {entry.uid for entry in cloud.values()}
     for rel in sorted(local.keys() | cloud.keys() | previous.keys()):
         # Keep excluded baselines and interrupted deletions for safe re-inclusion.
@@ -721,12 +795,15 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             else:
                 action = 'held-deletion' if lhash is None or entry is None else 'conflict'
         remote_obstructed = is_remote_obstructed(rel)
+        local_obstructed = lhash is None and is_local_obstructed(rel)
         if rel in pending and action not in ('equal', 'gone'):
             print(f'Interrupted deletion needs review: {rel!r}', flush=True)
             action = 'held-deletion'
-        if action == 'gone' and remote_obstructed:
+        if action == 'gone' and (remote_obstructed or local_obstructed):
             action = 'conflict'
         if action in ('upload', 'trash-local') and remote_obstructed:
+            action = 'conflict'
+        if action == 'download' and local_obstructed:
             action = 'conflict'
         if action == 'conflict' and resolve_conflicts and lhash is not None and entry is not None and not remote_obstructed:
             action = 'conflict-copy'
@@ -734,16 +811,14 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             # Edit always wins: restore the surviving edited copy to the side that deleted it.
             if lhash is not None and entry is None and not remote_obstructed:
                 action = 'upload'
-            elif lhash is None and entry is not None:
+            elif lhash is None and entry is not None and not local_obstructed:
                 action = 'download'
-        if action == 'trash-drive' and not local_missing(root, local_stat, rel, ignore_patterns, replace_defaults=replace_defaults):
+        if action == 'trash-drive' and local_obstructed:
             action = 'conflict'
         if action == 'trash-local':
             # Missing by name is not proof: a Drive rename/move must not remove the local copy.
-            if trashed_uids is None:
-                trashed_uids = drive_trash_uids()
             old_uid = previous[rel][1]
-            if old_uid in present_uids or old_uid not in trashed_uids:
+            if old_uid in present_uids or not is_confirmed_trashed(old_uid, 'file', rel, prev_folders, trash_cache):
                 print(f'Deletion not confirmed in Drive Trash: {rel!r}', flush=True)
                 action = 'held-deletion'
         plan[rel] = action
@@ -756,12 +831,19 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             activity(remote, new_rel, 'will-move-local', uid=entry.uid)
             continue
         try:
-            move_local(root, local_stat, old_rel, new_rel, previous[old_rel][0])
-            if entry.revision != previous[old_rel][2] and (entry.sha1 is None or entry.sha1 != previous[old_rel][0]):
-                lhash, entry = download(root, remote, new_rel, previous[old_rel][0], entry, state_dir)
-            else:
-                lhash = previous[old_rel][0]
+            old_sha1, old_uid, old_rev = previous[old_rel]
+            move_local(root, local_stat, old_rel, new_rel, old_sha1)
             del previous[old_rel]
+            previous[new_rel] = [old_sha1, old_uid, old_rev]
+            save(state_path, state)
+            record_local_parents(new_rel)
+            record_local_write(old_rel, 'gone')
+            record_local_write(new_rel, 'file')
+            if entry.revision != old_rev and (entry.sha1 is None or entry.sha1 != old_sha1):
+                lhash, entry = download(root, remote, new_rel, old_sha1, entry, state_dir)
+                record_local_write(new_rel, 'file')
+            else:
+                lhash = old_sha1
             previous[new_rel] = [lhash, entry.uid, entry.revision]
             save(state_path, state)
         except PASS_ERRORS as exc:
@@ -780,7 +862,8 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             continue
         try:
             after = move_drive(root, local_stat, remote, root_uid, old_rel, new_rel, entry,
-                               previous[old_rel][0], dirs, ignore_patterns, replace_defaults=replace_defaults)
+                               previous[old_rel][0], dirs, ignore_patterns, replace_defaults=replace_defaults,
+                               dir_uids=dir_uids)
             del previous[old_rel]
             previous[new_rel] = [local[new_rel], after.uid, after.revision]
             save(state_path, state)
@@ -845,7 +928,9 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
                     print(f'upload: {rel!r}', flush=True)
                     try:
                         path = destination(root, rel)
-                        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='proton-sync-upload-'))
+                        staging_root = state_dir / 'staging'
+                        staging_root.mkdir(mode=0o700, exist_ok=True)
+                        tmp = stack.enter_context(tempfile.TemporaryDirectory(prefix='upload-', dir=staging_root))
                         staged = Path(tmp) / path.name
                         if read_local(path, staged) != lhash:
                             raise RuntimeError('Local file changed during scan')
@@ -943,6 +1028,8 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
                             problems += 1
                             continue
                         transferred += 1
+                        record_local_parents(rel)
+                        record_local_write(rel, 'file')
                         activity(remote, rel, 'downloaded', uid=entry.uid)
                         previous[rel] = [digest, entry.uid, entry.revision]
                     save(state_path, state)
@@ -983,6 +1070,9 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
                 problems += 1
                 continue
             transferred += 1
+            record_local_parents(rel)
+            record_local_write(conflict_rel, 'file')
+            record_local_write(rel, 'file')
             previous[rel] = [new_hash, after.uid, after.revision]
             excluded.discard(rel)
             save(state_path, state)
@@ -990,7 +1080,8 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             activity(remote, rel, 'downloaded', uid=after.uid)
             # Upload the saved local conflict copy right away so both sides see both versions.
             try:
-                c_hash, c_entry = upload(root, remote, conflict_rel, lhash, None, dirs)
+                c_hash, c_entry = upload(root, remote, conflict_rel, lhash, None, dirs,
+                                         dir_uids=dir_uids, state_dir=state_dir)
             except PASS_ERRORS as exc:
                 print(f'held conflict copy {conflict_rel!r}: {exc}', file=sys.stderr, flush=True)
             else:
@@ -1000,9 +1091,12 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
         elif action in ('upload', 'download', *trash_actions):
             try:
                 if action == 'upload':
-                    lhash, entry = upload(root, remote, rel, lhash, entry, dirs)
+                    lhash, entry = upload(root, remote, rel, lhash, entry, dirs,
+                                          dir_uids=dir_uids, state_dir=state_dir)
                 elif action == 'download':
                     lhash, entry = download(root, remote, rel, lhash, entry, state_dir)
+                    record_local_parents(rel)
+                    record_local_write(rel, 'file')
                 else:
                     pending[rel] = action
                     save(state_path, state)
@@ -1010,7 +1104,8 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
                         trash_drive(root, local_stat, remote, root_uid, rel, entry, ignore_patterns, replace_defaults=replace_defaults)
                     else:
                         trash_local(root, local_stat, remote, root_uid, rel, previous[rel][1], lhash, state_dir,
-                                    ignore_patterns, replace_defaults=replace_defaults)
+                                    ignore_patterns, replace_defaults=replace_defaults, prev_folders=prev_folders)
+                        record_local_write(rel, 'gone')
             except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
                 print(f'held {rel!r}: {exc}', file=sys.stderr, flush=True)
                 activity(remote, rel, 'error', uid=entry.uid if entry else root_uid, folder=entry is None)
@@ -1032,8 +1127,6 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
                 progress(remote, min(transferred, total_work), total_work)
 
     # Sync empty directories in both directions, and safely remove empty previously-synced directories.
-    prev_folders = state.setdefault('folders', {})
-    trashed_folder_uids = None
 
     # 1) Remove empty previously-synced Drive folders deleted locally (deepest first).
     if propagate_deletions and not too_many and not problems:
@@ -1046,7 +1139,11 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             if not uid or uid != prev_folders[rel_dir] or not NODE_UID.fullmatch(uid):
                 continue
             prefix = rel_dir + '/'
-            if any(p.startswith(prefix) for p in previous) or any(d.startswith(prefix) for d in dirs if d != rel_dir):
+            if (rel_dir in nonempty_cloud_dirs
+                    or any(p.startswith(prefix) for p in previous)
+                    or any(p.startswith(prefix) for p in blocked)
+                    or any(p.startswith(prefix) for p in cloud if plan.get(p) != 'trash-drive' and p not in local_moves)
+                    or any(d.startswith(prefix) for d in dirs if d != rel_dir)):
                 continue
             if not local_missing(root, local_stat, rel_dir, ignore_patterns, replace_defaults=replace_defaults):
                 continue
@@ -1076,9 +1173,7 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             if ignored_path(rel_dir, ignore_patterns, replace_defaults=replace_defaults):
                 continue
             old_uid = prev_folders[rel_dir]
-            if trashed_folder_uids is None:
-                trashed_folder_uids = drive_trash_folder_uids()
-            if old_uid not in trashed_folder_uids or old_uid in dir_uids.values():
+            if old_uid in dir_uids.values() or not is_confirmed_trashed(old_uid, 'folder', rel_dir, prev_folders, trash_cache):
                 continue
             local_dir_path = root / rel_dir
             if not local_dir_path.is_dir() or local_dir_path.is_symlink() or any(local_dir_path.iterdir()):
@@ -1090,6 +1185,7 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             try:
                 remove_empty_local_dir(root, local_stat, rel_dir, ignore_patterns, replace_defaults=replace_defaults)
                 local_dirs.discard(rel_dir)
+                record_local_write(rel_dir, 'gone')
                 prev_folders.pop(rel_dir, None)
                 save(state_path, state)
             except PASS_ERRORS as exc:
@@ -1106,7 +1202,7 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             continue
         if propagate_deletions and rel_dir in prev_folders:
             continue
-        if (root / rel_dir).exists() or (root / rel_dir).is_symlink():
+        if is_local_obstructed(rel_dir):
             continue
         print(f'create local folder: {rel_dir!r}', flush=True)
         if preview:
@@ -1114,7 +1210,9 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             continue
         try:
             ensure_local_dir(root, local_stat, rel_dir)
+            record_local_parents(rel_dir)
             local_dirs.add(rel_dir)
+            record_local_write(rel_dir, 'dir')
         except PASS_ERRORS as exc:
             print(f'held folder {rel_dir!r}: {exc}', file=sys.stderr, flush=True)
             activity(remote, rel_dir, 'error', uid=root_uid, folder=True)
@@ -1128,7 +1226,7 @@ def _sync_pass(root: Path, remote: str, state_dir: Path, *, preview: bool, propa
             continue
         if propagate_deletions and rel_dir in prev_folders:
             continue
-        if is_remote_obstructed(rel_dir):
+        if rel_dir in cloud or is_remote_obstructed(rel_dir):
             continue
         print(f'create Drive folder: {rel_dir!r}', flush=True)
         if preview:
@@ -1206,6 +1304,10 @@ def local_missing(root: Path, identity: os.stat_result, rel: str,
         return True
     except NotADirectoryError:
         return False
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:
+            return False
+        raise
     return False
 
 
@@ -1226,18 +1328,50 @@ def trash_drive(root: Path, identity: os.stat_result, remote: str, root_uid: str
         raise RuntimeError('Drive did not confirm moving this file to Trash')
 
 
-def drive_trash_uids() -> set[str]:
+def drive_trash_sets() -> dict[str, set[str]]:
     rows = proton('list', '/trash')
     if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        raise RuntimeError('Could not verify files in Drive Trash')
-    return {row['uid'] for row in rows if row.get('type') == 'file' and isinstance(row.get('uid'), str)}
+        raise RuntimeError('Could not verify items in Drive Trash')
+    return {
+        'file': {row['uid'] for row in rows if row.get('type') == 'file' and isinstance(row.get('uid'), str)},
+        'folder': {row['uid'] for row in rows if row.get('type') == 'folder' and isinstance(row.get('uid'), str)},
+    }
+
+
+def drive_trash_uids() -> set[str]:
+    return drive_trash_sets()['file']
 
 
 def drive_trash_folder_uids() -> set[str]:
-    rows = proton('list', '/trash')
-    if not isinstance(rows, list) or not all(isinstance(row, dict) for row in rows):
-        raise RuntimeError('Could not verify folders in Drive Trash')
-    return {row['uid'] for row in rows if row.get('type') == 'folder' and isinstance(row.get('uid'), str)}
+    return drive_trash_sets()['folder']
+
+
+def is_confirmed_trashed(uid: str, kind: str, rel: str, prev_folders: dict[str, str],
+                         trash_cache: dict[str, set[str]] | None = None) -> bool:
+    if _ACTIVE_SESSION is not None and _ACTIVE_SESSION.proc.poll() is None and NODE_UID.fullmatch(uid):
+        res = proton('is-trashed', uid, kind)
+        if not isinstance(res, dict) or not isinstance(res.get('trashed'), bool):
+            raise RuntimeError('Could not verify Drive Trash status')
+        return res['trashed']
+    if trash_cache is None:
+        sets = drive_trash_sets()
+    else:
+        if not trash_cache:
+            trash_cache.update(drive_trash_sets())
+        sets = trash_cache
+    if uid in sets[kind]:
+        return True
+    if sets['folder'] and NODE_UID.fullmatch(uid):
+        parent = Path(rel).parent
+        while parent != Path('.'):
+            anc_uid = prev_folders.get(parent.as_posix(), '')
+            if anc_uid and anc_uid in sets['folder']:
+                res = proton('is-trashed', uid, kind)
+                if not isinstance(res, dict) or not isinstance(res.get('trashed'), bool):
+                    raise RuntimeError('Could not verify Drive Trash status')
+                return res['trashed']
+            parent = parent.parent
+    return False
 
 
 def trash_empty_drive_folder(root: Path, identity: os.stat_result, remote: str, root_uid: str, rel_dir: str, uid: str,
@@ -1268,7 +1402,8 @@ def remove_empty_local_dir(root: Path, identity: os.stat_result, rel_dir: str,
 
 def trash_local(root: Path, identity: os.stat_result, remote: str, root_uid: str, rel: str,
                 uid: str, expected: str, state_dir: Path,
-                patterns: tuple[str, ...] = (), *, replace_defaults: bool = False) -> None:
+                patterns: tuple[str, ...] = (), *, replace_defaults: bool = False,
+                prev_folders: dict[str, str] | None = None) -> None:
     info = remote_folder(remote)
     if info is None or info['uid'] != root_uid:
         raise RuntimeError('The selected Drive folder changed before deletion')
@@ -1279,7 +1414,7 @@ def trash_local(root: Path, identity: os.stat_result, remote: str, root_uid: str
             raise
     else:
         raise RuntimeError('The Drive path is no longer missing')
-    if uid not in drive_trash_uids():
+    if not is_confirmed_trashed(uid, 'file', rel, prev_folders or {}):
         raise RuntimeError('The file is no longer confirmed in Drive Trash')
     recovery_root = state_dir / 'deleted'
     recovery_root.mkdir(mode=0o700, exist_ok=True)
@@ -1304,9 +1439,14 @@ def trash_local(root: Path, identity: os.stat_result, remote: str, root_uid: str
 
 
 def upload(root: Path, remote: str, rel: str, expected: str, entry: CloudFile | None,
-           dirs: set[str]) -> tuple[str, CloudFile]:
+           dirs: set[str], *, dir_uids: dict[str, str] | None = None,
+           state_dir: Path | None = None) -> tuple[str, CloudFile]:
     path = destination(root, rel)
-    with tempfile.TemporaryDirectory(prefix='proton-sync-upload-') as tmp:
+    staging_root = None
+    if state_dir is not None:
+        staging_root = state_dir / 'staging'
+        staging_root.mkdir(mode=0o700, exist_ok=True)
+    with tempfile.TemporaryDirectory(prefix='proton-sync-upload-', dir=staging_root) as tmp:
         staged = Path(tmp) / path.name
         if read_local(path, staged) != expected:
             raise RuntimeError('Local file changed during scan')
@@ -1314,8 +1454,10 @@ def upload(root: Path, remote: str, rel: str, expected: str, entry: CloudFile | 
         for part in rel.split('/')[:-1]:
             child = f'{parent}/{part}' if parent else part
             if child not in dirs:
-                proton('create-folder', f'{remote}/{parent}' if parent else remote, part)
+                created = proton('create-folder', f'{remote}/{parent}' if parent else remote, part)
                 dirs.add(child)
+                if dir_uids is not None and isinstance(created, dict) and isinstance(created.get('uid'), str) and created['uid']:
+                    dir_uids[child] = created['uid']
             parent = child
         if entry is not None and cloud_file(proton('info', f'{remote}/{rel}')) != entry:
             raise RuntimeError('Drive file changed during scan')
@@ -1353,6 +1495,74 @@ def download(root: Path, remote: str, rel: str, expected: str | None, entry: Clo
         return digest, entry
 
 
+_ERE_SPECIAL = frozenset('.^$+(){}|\\')
+
+
+def _glob_to_ere(pattern: str) -> str:
+    """Convert a validated basename shell glob into a single-component POSIX ERE."""
+    out: list[str] = []
+    i = 0
+    n = len(pattern)
+    while i < n:
+        ch = pattern[i]
+        if ch == '*':
+            out.append('[^/]*')
+        elif ch == '?':
+            out.append('[^/]')
+        elif ch == '[':
+            j = i + 1
+            neg = False
+            if j < n and pattern[j] == '!':
+                neg = True
+                j += 1
+            if j < n and pattern[j] == ']':
+                j += 1
+            end = pattern.find(']', j)
+            if end < 0:
+                out.append(r'\[')
+            else:
+                body = pattern[i + 1 + (1 if neg else 0):end]
+                if neg:
+                    prefix = ']' if body.startswith(']') else ''
+                    rest = body[1:] if prefix else body
+                    if rest.startswith('-'):
+                        rest = rest[1:] + '-'
+                    out.append(f'[^{prefix}/{rest}]')
+                elif body == '^':
+                    out.append(r'\^')
+                elif body.startswith('^'):
+                    out.append(f'([{body[1:]}]|\\^)')
+                else:
+                    out.append(f'[{body}]')
+                i = end
+        elif ch in _ERE_SPECIAL:
+            out.append('\\' + ch)
+        else:
+            out.append(ch)
+        i += 1
+    return ''.join(out)
+
+
+def _escape_ere(text: str) -> str:
+    return ''.join('\\' + ch if ch in _ERE_SPECIAL or ch in '*?[]' else ch for ch in text)
+
+
+def _watcher_exclude_regex(folder: Path, ignore_patterns: tuple[str, ...] = (), *,
+                           replace_defaults: bool = False) -> str:
+    if replace_defaults:
+        active = (*INTERNAL_PATTERNS, *ignore_patterns)
+    else:
+        active = (*sorted(DIRS), *PATTERNS, *ignore_patterns)
+    seen: set[str] = set()
+    parts: list[str] = []
+    for pat in active:
+        if pat not in seen:
+            seen.add(pat)
+            parts.append(_glob_to_ere(pat))
+    root_ere = _escape_ere(str(folder).rstrip('/'))
+    return fr'^{root_ere}(/.+)?/({"|".join(parts)})(/|$)'
+
+
 @contextlib.contextmanager
 def local_watcher(folder: Path, enabled: bool, ignore_patterns: tuple[str, ...] = (), *, replace_defaults: bool = False):
     executable = shutil.which('inotifywait') if enabled else None
@@ -1360,10 +1570,8 @@ def local_watcher(folder: Path, enabled: bool, ignore_patterns: tuple[str, ...] 
         yield None
         return
     # Only wake reconciliation; event paths are never used as transfer inputs.
-    active_dirs = sorted(d for d in DIRS if ignored(d, ignore_patterns, replace_defaults=replace_defaults))
-    excluded_parts = [re.escape(name) for name in active_dirs] + [r'\.proton-sync-[^/]*']
-    watcher = subprocess.Popen([executable, '--monitor', '--recursive', '--quiet', '--format', 'change',
-                                '--exclude', fr'/({"|".join(excluded_parts)})(/|$)',
+    watcher = subprocess.Popen([executable, '--monitor', '--recursive', '--quiet', '--format', '%w%f',
+                                '--exclude', _watcher_exclude_regex(folder, ignore_patterns, replace_defaults=replace_defaults),
                                 '--event', 'close_write,create,delete,move', '--', str(folder)],
                                stdout=subprocess.PIPE)
     try:
@@ -1378,15 +1586,97 @@ def local_watcher(folder: Path, enabled: bool, ignore_patterns: tuple[str, ...] 
         watcher.stdout.close()
 
 
-def wait_for_local_change(events, interval: float) -> bool:
+def _event_rel_path(raw_line: bytes, folder: Path, root_resolved: Path) -> str | None:
+    line = os.fsdecode(raw_line).rstrip('/')
+    try:
+        return Path(line).relative_to(folder).as_posix()
+    except ValueError:
+        try:
+            return Path(line).relative_to(root_resolved).as_posix()
+        except ValueError:
+            return None
+
+
+def drain_self_events(events, folder: Path, local_writes: dict[str, tuple[int, int] | str | None],
+                      ignore_patterns: tuple[str, ...] = (), *, replace_defaults: bool = False) -> bool:
+    """Drain queued inotifywait lines after sync; return True if any external change was observed."""
+    if events is None or events.closed or not local_writes:
+        return False
+    buf = b''
+    deadline = time.monotonic() + 0.2
+    wait = 0.05
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if not select.select([events], [], [], min(wait, remaining))[0]:
+            break
+        chunk = os.read(events.fileno(), 65536)
+        if not chunk:
+            events.close()
+            break
+        buf += chunk
+        wait = 0.02
+    if not buf:
+        return False
+    if not buf.endswith(b'\n'):
+        return True
+    root_resolved = folder.resolve()
+    for raw_line in buf.splitlines():
+        rel = _event_rel_path(raw_line, folder, root_resolved)
+        if rel is None:
+            return True
+        if rel == '.':
+            continue
+        if ignored_path(rel, ignore_patterns, replace_defaults=replace_defaults):
+            continue
+        if rel not in local_writes:
+            return True
+        expected = local_writes[rel]
+        target = folder / rel
+        if expected is None:
+            if target.exists() or target.is_symlink():
+                return True
+        elif expected == 'dir':
+            if not target.is_dir() or target.is_symlink():
+                return True
+        else:
+            try:
+                st = target.lstat()
+            except OSError:
+                return True
+            if not stat.S_ISREG(st.st_mode) or (st.st_mtime_ns, st.st_size) != expected:
+                return True
+    return False
+
+
+def wait_for_local_change(events, interval: float, folder: Path | None = None,
+                          ignore_patterns: tuple[str, ...] = (), *, replace_defaults: bool = False) -> bool:
     if events is None or events.closed:
         time.sleep(interval)
         return False
-    if not select.select([events], [], [], interval)[0]:
-        return False
-    if not os.read(events.fileno(), 65536):
-        events.close()  # Watcher exited; future waits use timers without spinning.
-        return False
+    end = time.monotonic() + interval
+    root_resolved = folder.resolve() if folder is not None else None
+    while True:
+        remaining = max(0.0, end - time.monotonic())
+        if not select.select([events], [], [], remaining)[0]:
+            return False
+        chunk = os.read(events.fileno(), 65536)
+        if not chunk:
+            events.close()  # Watcher exited; future waits use timers without spinning.
+            return False
+        if folder is not None and chunk.endswith(b'\n'):
+            saw_tracked = False
+            for raw_line in chunk.splitlines():
+                rel = _event_rel_path(raw_line, folder, root_resolved)
+                if rel is None or (rel != '.' and not ignored_path(rel, ignore_patterns, replace_defaults=replace_defaults)):
+                    saw_tracked = True
+                    break
+            if not saw_tracked:
+                if time.monotonic() >= end:
+                    return False
+                continue
+        break
     # Coalesce a burst but don't postpone indefinitely for a busy folder.
     deadline = time.monotonic() + 4
     while time.monotonic() < deadline:
@@ -1396,6 +1686,9 @@ def wait_for_local_change(events, interval: float) -> bool:
             events.close()
             break
     return True
+
+
+_default_wait_for_local_change = wait_for_local_change
 
 
 def valid_checkpoint(value: object) -> bool:
@@ -1411,6 +1704,18 @@ def poll_drive(checkpoint: dict | None) -> tuple[dict, bool]:
         raise RuntimeError('Drive returned an invalid event checkpoint')
     next_checkpoint = {key: result[key] for key in ('scope', 'cursor')}
     return next_checkpoint, result['changed'] or next_checkpoint != checkpoint
+
+
+_default_poll_drive = poll_drive
+
+
+@contextlib.contextmanager
+def _watch_cycle_session():
+    if proton is not _default_proton or poll_drive is not _default_poll_drive or sync is not _default_sync:
+        yield
+        return
+    with proton_session():
+        yield
 
 
 def watch_sync(folder: Path, remote: str, state_dir: Path, propagate_deletions: bool, interval: int, events,
@@ -1432,58 +1737,80 @@ def watch_sync(folder: Path, remote: str, state_dir: Path, propagate_deletions: 
         nonlocal shown_status
         value = (status, event_outage)
         if value != shown_status:
-            print('@protondrivesync ' + json.dumps({'remote': remote, 'status': status,
-                                                   'periodicFallback': event_outage}), flush=True)
+            print('@protondrivesync ' + json.dumps(_status_payload(remote, status, periodicFallback=event_outage)), flush=True)
             shown_status = value
 
     publish_status()
     while True:
         now = time.monotonic()
         candidate = None
-        if now >= next_poll:
-            try:
-                # After repeated failures, an invalid server cursor must not
-                # leave us on fallback forever. Bootstrap before a full scan.
-                candidate, changed = poll_drive(None if event_failures >= 2 else checkpoint)
-            except PASS_ERRORS as exc:
-                event_failures += 1
-                if not event_outage:
-                    print(f'Drive events unavailable; using periodic scans: {exc}', file=sys.stderr, flush=True)
-                event_outage = True
-                poll_delay = min(poll_delay * 2, 300)
-            else:
-                if event_outage:
-                    print('Drive events reconnected.', flush=True)
-                event_outage = False
-                event_failures = 0
-                poll_delay = EVENT_INTERVAL
-                dirty |= changed
-            next_poll = time.monotonic() + poll_delay
-        if dirty or time.monotonic() >= next_scan:
-            status = 'checking'
-            publish_status()
-            try:
-                held = sync(folder, remote, state_dir, preview=False, propagate_deletions=propagate_deletions,
-                            event_checkpoint=candidate, ignore_patterns=ignore_patterns,
-                            replace_defaults=replace_defaults, resolve_conflicts=resolve_conflicts)
-            except PASS_ERRORS as exc:
-                print(f'Sync stopped for this pass: {exc}', file=sys.stderr, flush=True)
-                status = 'retrying'
-                publish_status()
-                # Avoid retry loops from our own filesystem writes or a replayed event.
-                time.sleep(min(interval, EVENT_INTERVAL))
-                dirty = True
-                continue
-            if candidate is not None:
-                checkpoint = candidate
-            dirty = False
-            status = 'held' if held else 'current'
-            next_scan = time.monotonic() + interval
+        sync_failed = False
+        if now >= next_poll or dirty or now >= next_scan:
+            with _watch_cycle_session():
+                if now >= next_poll:
+                    try:
+                        # After repeated failures, an invalid server cursor must not
+                        # leave us on fallback forever. Bootstrap before a full scan.
+                        candidate, changed = poll_drive(None if event_failures >= 2 else checkpoint)
+                    except PASS_ERRORS as exc:
+                        event_failures += 1
+                        if not event_outage:
+                            print(f'Drive events unavailable; using periodic scans: {exc}', file=sys.stderr, flush=True)
+                        event_outage = True
+                        poll_delay = min(poll_delay * 2, 300)
+                    else:
+                        if event_outage:
+                            print('Drive events reconnected.', flush=True)
+                        event_outage = False
+                        event_failures = 0
+                        poll_delay = EVENT_INTERVAL
+                        dirty |= changed
+                    next_poll = time.monotonic() + poll_delay
+                if dirty or time.monotonic() >= next_scan:
+                    status = 'checking'
+                    publish_status()
+                    local_writes: dict[str, tuple[int, int] | str | None] = {}
+                    try:
+                        sync_kwargs = {
+                            'preview': False,
+                            'propagate_deletions': propagate_deletions,
+                            'event_checkpoint': candidate,
+                            'ignore_patterns': ignore_patterns,
+                            'replace_defaults': replace_defaults,
+                            'resolve_conflicts': resolve_conflicts,
+                        }
+                        if sync is _default_sync:
+                            sync_kwargs['local_writes'] = local_writes
+                        held = sync(folder, remote, state_dir, **sync_kwargs)
+                    except PASS_ERRORS as exc:
+                        print(f'Sync stopped for this pass: {exc}', file=sys.stderr, flush=True)
+                        status = 'retrying'
+                        publish_status()
+                        sync_failed = True
+                    else:
+                        if candidate is not None:
+                            checkpoint = candidate
+                        dirty = drain_self_events(events, folder, local_writes, ignore_patterns,
+                                                  replace_defaults=replace_defaults)
+                        status = 'held' if held else 'current'
+                        next_scan = time.monotonic() + interval
+        if sync_failed:
+            # Avoid retry loops from our own filesystem writes or a replayed event.
+            time.sleep(min(interval, EVENT_INTERVAL))
+            dirty = True
+            continue
         publish_status()
-        dirty = wait_for_local_change(events, max(0, min(next_poll, next_scan) - time.monotonic()))
+        if not dirty:
+            delay = max(0, min(next_poll, next_scan) - time.monotonic())
+            if wait_for_local_change is _default_wait_for_local_change:
+                dirty = wait_for_local_change(events, delay, folder, ignore_patterns,
+                                              replace_defaults=replace_defaults)
+            else:
+                dirty = wait_for_local_change(events, delay)
 
 
 def main() -> int:
+    signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('command', choices=['login', 'auth-check', 'preview', 'once', 'watch'])
     parser.add_argument('folder', nargs='?', help='local folder; omit to open the folder picker')
@@ -1502,7 +1829,10 @@ def main() -> int:
         result = proton('login', timeout=620)
         return 0 if isinstance(result, dict) and result.get('signedIn') is True else 1
     if args.command == 'auth-check':
-        info = proton('info', ROOT, timeout=15)
+        try:
+            info = proton('info', ROOT, timeout=15)
+        except SessionBusy:
+            return 75
         return 0 if isinstance(info, dict) and info.get('type') == 'folder' and info.get('uid') else 1
     if args.interval < 30:
         parser.error('--interval must be at least 30 seconds')
