@@ -1,5 +1,11 @@
 # ProtonDriveSync
 
+[![GitHub release](https://img.shields.io/github/v/release/jukefr/ProtonDriveSync?style=flat-square&logo=github)](https://github.com/jukefr/ProtonDriveSync/releases)
+[![Downloads](https://img.shields.io/github/downloads/jukefr/ProtonDriveSync/total?style=flat-square&logo=github)](https://github.com/jukefr/ProtonDriveSync/releases)
+![Linux](https://img.shields.io/badge/Platform-Linux-FCC624?style=flat-square&logo=linux&logoColor=black)
+[![License](https://img.shields.io/badge/license-GPL--3.0-blue?style=flat-square)](https://github.com/jukefr/ProtonDriveSync/blob/main/LICENSE)
+[![Ko-fi](https://img.shields.io/badge/Ko--fi-Support-FF5E5B?style=flat-square&logo=ko-fi&logoColor=white)](https://ko-fi.com/cmoswipe)
+
 ProtonDriveSync is an unofficial Linux desktop app that keeps one local folder in sync with one folder in Proton Drive's My files. It gives you a Dropbox-style workflow: browser sign-in, a taskbar status icon, a live activity window with private Drive links, and a background systemd user service.
 
 It bundles the pinned [Proton Drive SDK](https://github.com/ProtonDriveApps/sdk) into a standalone helper binary and stores its own session in your desktop Secret Service keyring. You do not need rclone, the separate Proton Drive CLI, or a standalone Node/Bun runtime once the package is installed.
